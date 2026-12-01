@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/Greedeks/AI-OptiChat/issues
 // @downloadURL  https://github.com/Greedeks/AI-OptiChat/releases/latest/download/AI-OptiChat.user.js
 // @updateURL    https://github.com/Greedeks/AI-OptiChat/releases/latest/download/AI-OptiChat.user.js
-// @version      1.0
+// @version      1.1
 // @description  Optimization & anti-lag for long AI chats (skip off-screen messages, input batching, light styles)
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%23121214'/><circle cx='32' cy='32' r='13' fill='%238b9bff'/></svg>
 // @author       Greedeks
@@ -20,6 +20,11 @@
 // @match        https://*.kimi.com/*
 // @match        https://kimi.ai/*
 // @match        https://*.kimi.ai/*
+// @match        https://grok.com/*
+// @match        https://*.grok.com/*
+// @match        https://perplexity.ai/*
+// @match        https://*.perplexity.ai/*
+// @match        https://chat.qwen.ai/*
 // @grant        GM_addStyle
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -32,19 +37,23 @@
     'use strict';
 
     // #region Configuration & Site Profiles
-    const BUILD_VERSION = '1.0';
+    const BUILD_VERSION = '1.1';
     const REPO_URL = 'https://github.com/Greedeks/AI-OptiChat';
     const STORAGE_PREFIX = 'aiOptiChat_';
     const UI_ID = 'ai-optichat';
     const EDGE = 8;
     const DEFAULT_POS = { r: 18, b: 16 };
     const MAX_THRESHOLD = 1000;
+    const TYPING_PRESETS = [120, 180, 240, 320, 400];
+    const DEFAULT_TYPING_MS = 240;
 
     const SITE_SCOPED_KEYS = new Set([
         'freezeFarEnabled',
         'prerenderEnabled',
         'blocksOptEnabled',
+        'containOptEnabled',
         'typingBoostEnabled',
+        'typingFlushMs',
         'spellcheckOffEnabled'
     ]);
 
@@ -68,15 +77,18 @@
     const LOCKED_KEY = `${STORAGE_PREFIX}ui_locked`;
     const COLLAPSED_KEY = `${STORAGE_PREFIX}ui_collapsed`;
     const LANGUAGE_KEY = `${STORAGE_PREFIX}global:language`;
+    const THEME_KEY = `${STORAGE_PREFIX}global:theme`;
 
-    const HAS_TEXTAREA_INPUT = !/(^|\.)(claude\.ai|chatgpt\.com)$/.test(location.hostname);
+    const HAS_TEXTAREA_INPUT = !/(^|\.)(claude\.ai|chatgpt\.com|perplexity\.ai)$/.test(location.hostname);
 
     const BASE_DEFAULTS = {
         minTurns: 0,
         freezeFarEnabled: true,
         prerenderEnabled: true,
         blocksOptEnabled: false,
+        containOptEnabled: true,
         typingBoostEnabled: HAS_TEXTAREA_INPUT,
+        typingFlushMs: DEFAULT_TYPING_MS,
         spellcheckOffEnabled: false,
         effectsOffEnabled: true,
         noAnimEnabled: true,
@@ -86,14 +98,24 @@
     };
 
     const CONFIG = {
-        typingFlushMs: 240,
         intrinsicHeight: '600px',
         blockIntrinsicHeight: '240px',
-        prerenderMarginPx: 1600,
-        scanMs: 2000,
+        prerenderMarginPx: 800,
+        scanMs: 5000,
         scanThrottleMs: 80,
         statusRefreshMs: 1000
     };
+
+    function updateThreadMax(current) {
+        const route = location.pathname + location.search;
+        if (state.lastPath !== route) {
+            state.lastPath = route;
+            state.threadMaxCount = current;
+        } else {
+            state.threadMaxCount = Math.max(state.threadMaxCount, current);
+        }
+        return state.threadMaxCount;
+    }
 
     const SITE_PROFILES = [
         {
@@ -125,22 +147,24 @@
             match: /chatgpt\.com$/,
             turns: ['div[data-virtualized-turn]', '[data-testid^="conversation-turn"]'],
             count: () => {
-                let max = -1;
+                let maxTurn = -1;
                 for (const node of document.querySelectorAll('[data-content-search-turn-key]')) {
                     const match = /^fallback-turn-(\d+)$/.exec(node.getAttribute('data-content-search-turn-key') || '');
-                    if (match && Number(match[1]) > max) max = Number(match[1]);
+                    if (match && Number(match[1]) > maxTurn) maxTurn = Number(match[1]);
                 }
+
+                let maxUnit = -1;
+                for (const node of document.querySelectorAll('[data-chatgpt-search-unit-key], [data-content-search-unit-key]')) {
+                    const val = node.getAttribute('data-chatgpt-search-unit-key') || node.getAttribute('data-content-search-unit-key') || '';
+                    const match = /^[^:]+:(\d+):/.exec(val);
+                    if (match && Number(match[1]) > maxUnit) maxUnit = Number(match[1]);
+                }
+
                 const inDom = document.querySelectorAll('div[data-virtualized-turn], [data-testid^="conversation-turn"]').length;
                 const roles = document.querySelectorAll('[data-conversation-role], [data-message-author-role]').length;
-                const current = Math.max((max + 1) * 2, inDom * 2, roles);
+                const current = Math.max((maxTurn + 1) * 2, maxUnit + 1, inDom * 2, roles);
 
-                if (state.lastPath !== location.pathname) {
-                    state.lastPath = location.pathname;
-                    state.threadMaxCount = current;
-                } else {
-                    state.threadMaxCount = Math.max(state.threadMaxCount, current);
-                }
-                return state.threadMaxCount;
+                return updateThreadMax(current);
             },
             scroller: '.thread-scroll-container',
             defaults: { freezeFarEnabled: false, prerenderEnabled: false, lazyImagesEnabled: false }
@@ -148,6 +172,16 @@
         {
             match: /deepseek\.com$/,
             turns: ['.ds-message'],
+            count: () => {
+                let max = -1;
+                for (const node of document.querySelectorAll('[data-virtual-list-item-key]')) {
+                    const idx = Number(node.getAttribute('data-virtual-list-item-key'));
+                    if (Number.isFinite(idx) && idx > max) max = idx;
+                }
+                const inDom = document.querySelectorAll('.ds-message').length;
+                return updateThreadMax(Math.max(max + 1, inDom));
+            },
+            scroller: 'div.ds-virtual-list',
             defaults: { freezeFarEnabled: false, prerenderEnabled: false }
         },
         {
@@ -155,6 +189,23 @@
             turns: ['.chat-content-item'],
             scroller: '.chat-detail-main',
             defaults: { freezeFarEnabled: false, prerenderEnabled: false }
+        },
+        {
+            match: /(^|\.)grok\.com$/,
+            turns: ['div[role="log"] div[role="article"]'],
+            scroller: 'div[data-testid="chat-transcript-scroller"], div[role="log"]',
+            defaults: { freezeFarEnabled: false, prerenderEnabled: false }
+        },
+        {
+            match: /(^|\.)perplexity\.ai$/,
+            turns: ['div.scrollable-container .flex.flex-col.gap-2 > div.w-full'],
+            scroller: 'div.scrollable-container',
+            defaults: { freezeFarEnabled: false, prerenderEnabled: false }
+        },
+        {
+            match: /^chat\.qwen\.ai$/,
+            turns: ['.qwen-chat-message'],
+            scroller: 'div.chat-messages'
         }
     ];
 
@@ -226,7 +277,14 @@
                 triggerLockedTitle: 'Нажмите, чтобы открыть настройки (кнопка закреплена)',
                 triggerUnlockedTitle: 'Перетащите в нужное место, затем нажмите «Закрепить» в меню',
                 langTitle: 'Сменить язык',
+                themeTitle: 'Тема интерфейса',
+                themeAuto: 'Адаптивная',
+                themeDark: 'Тёмная',
+                themeLight: 'Светлая',
                 githubTitle: 'Открыть репозиторий на GitHub',
+                typingDelayLabel: 'Буфер',
+                typingDelayUnit: 'мс',
+                typingResetTitle: `Нажмите, чтобы сбросить на ${DEFAULT_TYPING_MS} мс`,
                 tmEnable: 'Включить AI OptiChat и перезагрузить',
                 tmDisable: 'Отключить AI OptiChat полностью и перезагрузить',
                 settings: {
@@ -241,6 +299,10 @@
                     blocksOptEnabled: [
                         'Облегчить код и таблицы',
                         'Отложенная отрисовка длинных блоков кода и больших таблиц'
+                    ],
+                    containOptEnabled: [
+                        'Изоляция макета сообщений',
+                        'Изолирует пересчёт верстки (contain: layout style) при стриминге ответа'
                     ],
                     typingBoostEnabled: [
                         'Плавный ввод текста',
@@ -310,7 +372,14 @@
                 triggerLockedTitle: 'Click to open settings (button locked)',
                 triggerUnlockedTitle: 'Drag anywhere, then click Lock in the menu',
                 langTitle: 'Change language',
+                themeTitle: 'Interface theme',
+                themeAuto: 'Adaptive',
+                themeDark: 'Dark',
+                themeLight: 'Light',
                 githubTitle: 'Open GitHub repository',
+                typingDelayLabel: 'Buffer',
+                typingDelayUnit: 'ms',
+                typingResetTitle: `Click to reset to ${DEFAULT_TYPING_MS} ms`,
                 tmEnable: 'Enable AI OptiChat and reload',
                 tmDisable: 'Disable AI OptiChat completely and reload',
                 settings: {
@@ -325,6 +394,10 @@
                     blocksOptEnabled: [
                         'Optimize code & tables',
                         'Defers rendering of long code blocks and large markdown tables'
+                    ],
+                    containOptEnabled: [
+                        'Isolate message layout',
+                        'Applies contain: layout style so streaming tokens avoid full-page reflows'
                     ],
                     typingBoostEnabled: [
                         'Smooth typing',
@@ -476,9 +549,89 @@
         svg.append(path);
         return svg;
     }
+
+    function createThemeSvg(mode) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 16 16');
+        svg.setAttribute('width', '14');
+        svg.setAttribute('height', '14');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '1.45');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('aria-hidden', 'true');
+
+        if (mode === 'light') {
+            const c = document.createElementNS(ns, 'circle');
+            c.setAttribute('cx', '8');
+            c.setAttribute('cy', '8');
+            c.setAttribute('r', '3');
+            svg.append(c);
+
+            const rays = [
+                'M8 1.5v1.3', 'M8 13.2v1.3', 'M1.5 8h1.3', 'M13.2 8h1.3',
+                'M3.4 3.4l.9.9', 'M11.7 11.7l.9.9', 'M12.6 3.4l-.9.9', 'M4.3 11.7l-.9.9'
+            ];
+            for (const d of rays) {
+                const p = document.createElementNS(ns, 'path');
+                p.setAttribute('d', d);
+                svg.append(p);
+            }
+        } else if (mode === 'dark') {
+            const p = document.createElementNS(ns, 'path');
+            p.setAttribute('d', 'M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z');
+            svg.append(p);
+        } else {
+            const c = document.createElementNS(ns, 'circle');
+            c.setAttribute('cx', '8');
+            c.setAttribute('cy', '8');
+            c.setAttribute('r', '5.5');
+            const half = document.createElementNS(ns, 'path');
+            half.setAttribute('d', 'M8 2.5a5.5 5.5 0 0 1 0 11Z');
+            half.setAttribute('fill', 'currentColor');
+            half.setAttribute('stroke', 'none');
+            svg.append(c, half);
+        }
+
+        return svg;
+    }
     // #endregion
 
-    // #region State
+    // #region State & Theme Detection
+    const THEME_MODES = ['auto', 'dark', 'light'];
+    const DARK_TOKEN_RE = /(?:^|[\s_-])dark(?:$|[\s_-])/i;
+    const LIGHT_TOKEN_RE = /(?:^|[\s_-])light(?:$|[\s_-])/i;
+    const THEME_ATTRS = [
+        'data-theme', 'data-mode', 'data-color-scheme',
+        'data-color-mode', 'data-bs-theme', 'theme', 'color-scheme'
+    ];
+
+    function loadThemeMode() {
+        const saved = gmGet(THEME_KEY, 'auto');
+        return THEME_MODES.includes(saved) ? saved : 'auto';
+    }
+
+    function normalizeTypingMs(val) {
+        if (!Number.isFinite(val)) return DEFAULT_TYPING_MS;
+        let closest = TYPING_PRESETS[0];
+        let bestDiff = Math.abs(val - closest);
+        for (const preset of TYPING_PRESETS) {
+            const diff = Math.abs(val - preset);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                closest = preset;
+            }
+        }
+        return closest;
+    }
+
+    function typingPresetIndex(ms) {
+        const idx = TYPING_PRESETS.indexOf(normalizeTypingMs(ms));
+        return idx >= 0 ? idx : 2;
+    }
+
     function loadConfig() {
         const result = { ...DEFAULTS };
 
@@ -487,6 +640,8 @@
 
             if (typeof DEFAULTS[key] === 'boolean') {
                 if (typeof value === 'boolean') result[key] = value;
+            } else if (key === 'typingFlushMs') {
+                if (typeof value === 'number') result[key] = normalizeTypingMs(value);
             } else if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
                 result[key] = Math.min(MAX_THRESHOLD, Math.floor(value));
             }
@@ -502,16 +657,21 @@
     const state = {
         siteDisabled: Boolean(gmGet(DISABLED_KEY, false)),
         config: loadConfig(),
+        themeMode: loadThemeMode(),
         locked: Boolean(gmGet(LOCKED_KEY, true)),
         collapsed: Boolean(gmGet(COLLAPSED_KEY, false)),
         active: false,
         turns: [],
         turnCount: 0,
-        lastPath: location.pathname,
+        lastPath: location.pathname + location.search,
         threadMaxCount: 0,
 
         observer: null,
         turnObserver: null,
+        themeObserver: null,
+        themeObservedTargets: new WeakSet(),
+        themeRaf: 0,
+        themeTimer: null,
         scroller: null,
         observed: new WeakSet(),
         imgDone: new WeakSet(),
@@ -532,6 +692,8 @@
         trigger: null,
         menu: null,
         langMenu: null,
+        themeMenu: null,
+        themeBtn: null,
         dot: null,
         headDot: null,
         triggerLabel: null,
@@ -541,11 +703,138 @@
         stepperValue: null,
         stepperInput: null,
         thresholdResetBtn: null,
+        typingRangeWrap: null,
+        typingRangeInput: null,
+        typingRangeVal: null,
         switches: {}
     };
 
     function setSiteDisabled(disabled) {
         gmSet(DISABLED_KEY, disabled);
+    }
+
+    function parseRgbColor(color) {
+        const m = /rgba?\(\s*(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d+(?:\.\d+)?))?\s*\)/i.exec(color || '');
+        if (!m) return null;
+        return {
+            r: Number(m[1]),
+            g: Number(m[2]),
+            b: Number(m[3]),
+            a: m[4] !== undefined ? Number(m[4]) : 1
+        };
+    }
+
+    function readExplicitTheme(el) {
+        if (!el) return null;
+
+        for (const attr of THEME_ATTRS) {
+            const val = el.getAttribute?.(attr);
+            if (!val) continue;
+            if (DARK_TOKEN_RE.test(val)) return false;
+            if (LIGHT_TOKEN_RE.test(val)) return true;
+        }
+
+        const cls = typeof el.className === 'string' ? el.className : '';
+        if (cls) {
+            if (DARK_TOKEN_RE.test(cls)) return false;
+            if (LIGHT_TOKEN_RE.test(cls)) return true;
+        }
+
+        return null;
+    }
+
+    function detectPageIsLight() {
+        try {
+            const html = document.documentElement;
+            const body = document.body;
+            const appRoot = document.querySelector('ms-app, app-root, main, #root, #app, .theme-wrapper, .ant-layout');
+
+            // 1. Explicit theme classes and attributes on root elements
+            for (const el of [html, body, appRoot, body?.firstElementChild]) {
+                const explicit = readExplicitTheme(el);
+                if (explicit !== null) return explicit;
+            }
+
+            // 2. CSS color-scheme property
+            const cs = getComputedStyle(html).colorScheme || (body ? getComputedStyle(body).colorScheme : '') || '';
+            if (/\bdark\b/i.test(cs) && !/\blight\b/i.test(cs)) return false;
+            if (/\blight\b/i.test(cs) && !/\bdark\b/i.test(cs)) return true;
+
+            // 3. Computed background color luminance
+            for (const el of [body, html, appRoot]) {
+                if (!el) continue;
+                const bg = parseRgbColor(getComputedStyle(el).backgroundColor);
+                if (bg && bg.a > 0.1) {
+                    const lum = (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) / 255;
+                    return lum > 0.55;
+                }
+            }
+
+            // 4. Text luminance fallback when backgrounds are transparent
+            const fg = parseRgbColor(getComputedStyle(body || html).color);
+            if (fg && fg.a > 0.1) {
+                const fgLum = (0.299 * fg.r + 0.587 * fg.g + 0.114 * fg.b) / 255;
+                if (fgLum < 0.45) return true;
+                if (fgLum > 0.55) return false;
+            }
+
+            // 5. OS preference fallback
+            return window.matchMedia?.('(prefers-color-scheme: light)').matches ?? false;
+        } catch {
+            return false;
+        }
+    }
+
+    function applyTheme() {
+        if (!state.root) return;
+        const isLight = state.themeMode === 'light' || (state.themeMode === 'auto' && detectPageIsLight());
+        state.root.classList.toggle('theme-light', isLight);
+    }
+
+    function scheduleThemeCheck(withTransitionCheck = true) {
+        if (state.themeMode !== 'auto') return;
+
+        if (!state.themeRaf) {
+            state.themeRaf = requestAnimationFrame(() => {
+                state.themeRaf = 0;
+                applyTheme();
+            });
+        }
+
+        if (withTransitionCheck) {
+            clearTimeout(state.themeTimer);
+            state.themeTimer = setTimeout(applyTheme, 320);
+        }
+    }
+
+    function observeThemeTargets() {
+        if (!state.themeObserver) return;
+        const attrs = ['class', 'style', ...THEME_ATTRS];
+        const targets = [
+            document.documentElement,
+            document.body,
+            document.body?.firstElementChild,
+            document.querySelector('ms-app, app-root, main, #root, #app, .theme-wrapper, .ant-layout')
+        ];
+
+        for (const el of targets) {
+            if (!el || el === state.root || state.themeObservedTargets.has(el)) continue;
+            state.themeObservedTargets.add(el);
+            state.themeObserver.observe(el, { attributes: true, attributeFilter: attrs });
+        }
+    }
+
+    function setupThemeWatcher() {
+        try {
+            const mq = window.matchMedia?.('(prefers-color-scheme: light)');
+            mq?.addEventListener?.('change', () => scheduleThemeCheck(true));
+        } catch {}
+
+        if (!state.themeObserver) {
+            state.themeObserver = new MutationObserver(() => scheduleThemeCheck(true));
+        }
+
+        observeThemeTargets();
     }
     // #endregion
 
@@ -558,18 +847,22 @@
     const SAFE_ANIM_CHILDREN = ' :is(p, pre, code, table, span, a, img, svg, li, blockquote)';
 
     const OPT_CSS = `
-        ${turnSel(`${A}.ai5-freeze.ai5-with-prerender`, ':not(.ai5-near)')},
-        ${turnSel(`${A}.ai5-freeze:not(.ai5-with-prerender)`)} {
+        ${turnSel(`${A}.ai5-freeze.ai5-with-prerender`, ':not(.ai5-near):not(:focus-within)')},
+        ${turnSel(`${A}.ai5-freeze:not(.ai5-with-prerender)`, ':not(:focus-within)')} {
             content-visibility: auto;
             contain-intrinsic-size: auto ${CONFIG.intrinsicHeight};
         }
 
-        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, ':not(.ai5-near) pre')},
-        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, ':not(.ai5-near) table')},
-        ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' pre')},
-        ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' table')} {
+        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, ':not(.ai5-near) pre:not(:focus-within)')},
+        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, ':not(.ai5-near) table:not(:focus-within)')},
+        ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' pre:not(:focus-within)')},
+        ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' table:not(:focus-within)')} {
             content-visibility: auto;
             contain-intrinsic-size: auto ${CONFIG.blockIntrinsicHeight};
+        }
+
+        ${turnSel(`${A}.ai5-contain`)} {
+            contain: layout style;
         }
 
         ${A}.ai5-effects-off *:not(${insideTurns}) {
@@ -614,15 +907,25 @@
             --al-bg: #121214;
             --al-surface: #1a1a1e;
             --al-surface-hover: #24242a;
+            --al-card-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+            --al-badge-bg: rgba(255, 255, 255, 0.04);
             --al-border: rgba(255, 255, 255, 0.07);
             --al-border-strong: rgba(255, 255, 255, 0.14);
             --al-text: #f4f4f5;
             --al-muted: #8d8d96;
             --al-accent: #8b9bff;
             --al-accent-strong: #a3b0ff;
+            --al-accent-fg: #0d0e1a;
+            --al-switch-off: #34343a;
+            --al-knob-off: #b4b4bc;
+            --al-scrollbar: rgba(255, 255, 255, 0.18);
+            --al-shadow-sm: 0 6px 18px rgba(0, 0, 0, 0.4);
+            --al-shadow-md: 0 14px 34px rgba(0, 0, 0, 0.6);
+            --al-shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.6);
             --al-ok: #4ade80;
             --al-wait: #fbbf24;
             --al-danger: #ff6b6b;
+            --al-power-text: #fca5a5;
             --al-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 
             position: fixed;
@@ -631,6 +934,31 @@
             z-index: 2147483647;
             user-select: none;
             color: var(--al-text);
+        }
+
+        #${UI_ID}.theme-light {
+            --al-bg: #ffffff;
+            --al-surface: #f4f5f7;
+            --al-surface-hover: #eaecf2;
+            --al-card-bg: #f4f5f7;
+            --al-badge-bg: rgba(115, 103, 240, 0.08);
+            --al-border: rgba(15, 23, 42, 0.08);
+            --al-border-strong: rgba(15, 23, 42, 0.16);
+            --al-text: #111827;
+            --al-muted: #6b7280;
+            --al-accent: #7367f0;
+            --al-accent-strong: #5e52dc;
+            --al-accent-fg: #ffffff;
+            --al-switch-off: #cbd5e1;
+            --al-knob-off: #ffffff;
+            --al-scrollbar: rgba(15, 23, 42, 0.2);
+            --al-shadow-sm: 0 6px 18px rgba(15, 23, 42, 0.12);
+            --al-shadow-md: 0 14px 34px rgba(15, 23, 42, 0.16);
+            --al-shadow-lg: 0 22px 52px rgba(15, 23, 42, 0.2);
+            --al-ok: #16a34a;
+            --al-wait: #d97706;
+            --al-danger: #dc2626;
+            --al-power-text: #dc2626;
         }
 
         #${UI_ID} .al-trigger {
@@ -648,7 +976,7 @@
             font-weight: 500;
             letter-spacing: 0.005em;
             cursor: pointer;
-            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+            box-shadow: var(--al-shadow-sm);
             transition: background 0.15s var(--al-ease), border-color 0.15s var(--al-ease),
                         transform 0.12s var(--al-ease), opacity 0.15s ease;
         }
@@ -656,17 +984,17 @@
         #${UI_ID} .al-trigger.unlocked {
             cursor: grab;
             touch-action: none;
-            border-color: rgba(139, 155, 255, 0.5);
-            box-shadow: 0 0 0 2px rgba(139, 155, 255, 0.16), 0 6px 18px rgba(0, 0, 0, 0.4);
+            border-color: var(--al-accent);
+            box-shadow: 0 0 0 2px rgba(139, 155, 255, 0.2), var(--al-shadow-sm);
         }
 
         #${UI_ID} .al-trigger:hover {
             background: var(--al-surface);
-            border-color: rgba(255, 255, 255, 0.2);
+            border-color: var(--al-border-strong);
         }
 
         #${UI_ID} .al-trigger.unlocked:hover {
-            border-color: var(--al-accent);
+            border-color: var(--al-accent-strong);
         }
 
         #${UI_ID} .al-trigger:active {
@@ -703,8 +1031,10 @@
         #${UI_ID} .al-power-btn:focus-visible,
         #${UI_ID} .al-gh-btn:focus-visible,
         #${UI_ID} .al-lang-btn:focus-visible,
+        #${UI_ID} .al-theme-btn:focus-visible,
         #${UI_ID} .al-step-btn:focus-visible,
         #${UI_ID} .al-step-val-btn:focus-visible,
+        #${UI_ID} .al-range-val:focus-visible,
         #${UI_ID} .al-link-reset:focus-visible,
         #${UI_ID} .al-foot-btn:focus-visible {
             outline: 2px solid var(--al-accent);
@@ -727,12 +1057,12 @@
 
         #${UI_ID} .al-dot.on {
             background: var(--al-ok);
-            box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.16);
+            box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.18);
         }
 
         #${UI_ID} .al-dot.wait {
             background: var(--al-wait);
-            box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14);
+            box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.16);
         }
 
         #${UI_ID} .al-panel {
@@ -746,7 +1076,7 @@
             border-radius: 18px;
             border: 1px solid var(--al-border-strong);
             background: var(--al-bg);
-            box-shadow: 0 24px 56px rgba(0, 0, 0, 0.6);
+            box-shadow: var(--al-shadow-lg);
             transform-origin: bottom right;
             opacity: 0;
             visibility: hidden;
@@ -807,7 +1137,7 @@
             padding: 2px 8px;
             border-radius: 999px;
             border: 1px solid var(--al-border);
-            background: rgba(255, 255, 255, 0.04);
+            background: var(--al-badge-bg);
             color: var(--al-muted);
             font-size: 10.5px;
             font-weight: 550;
@@ -832,31 +1162,37 @@
             background: var(--al-surface);
         }
 
-        #${UI_ID} .al-gh-btn {
+        #${UI_ID} .al-gh-btn,
+        #${UI_ID} .al-theme-btn {
             display: inline-flex;
             align-items: center;
             justify-content: center;
             width: 26px;
             height: 24px;
+            padding: 0;
             border-radius: 6px;
             border: 0;
             background: transparent;
             color: var(--al-muted);
             text-decoration: none;
+            cursor: pointer;
             flex-shrink: 0;
             transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease;
         }
 
-        #${UI_ID} .al-gh-btn:hover {
+        #${UI_ID} .al-gh-btn:hover,
+        #${UI_ID} .al-theme-btn:hover {
             background: var(--al-surface-hover);
             color: var(--al-text);
         }
 
-        #${UI_ID} .al-gh-btn:active {
+        #${UI_ID} .al-gh-btn:active,
+        #${UI_ID} .al-theme-btn:active {
             transform: scale(0.94);
         }
 
-        #${UI_ID} .al-lang {
+        #${UI_ID} .al-lang,
+        #${UI_ID} .al-theme {
             position: relative;
         }
 
@@ -885,11 +1221,11 @@
         #${UI_ID} .al-flag-svg {
             display: block;
             border-radius: 2px;
-            box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
+            box-shadow: 0 0 0 1px var(--al-border-strong);
             flex-shrink: 0;
         }
 
-        #${UI_ID} .al-lang-menu {
+        #${UI_ID} .al-dropdown-menu {
             position: absolute;
             top: calc(100% + 8px);
             right: -2px;
@@ -898,12 +1234,12 @@
             overflow-y: auto;
             overscroll-behavior: contain;
             scrollbar-width: thin;
-            scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+            scrollbar-color: var(--al-scrollbar) transparent;
             padding: 4px;
             border-radius: 11px;
             border: 1px solid var(--al-border-strong);
             background: var(--al-bg);
-            box-shadow: 0 14px 34px rgba(0, 0, 0, 0.6);
+            box-shadow: var(--al-shadow-md);
             z-index: 20;
             transform-origin: top right;
             opacity: 0;
@@ -916,7 +1252,7 @@
                 visibility 0s linear 0.16s;
         }
 
-        #${UI_ID} .al-lang-menu.open {
+        #${UI_ID} .al-dropdown-menu.open {
             opacity: 1;
             visibility: visible;
             transform: translateY(0) scale(1);
@@ -927,7 +1263,7 @@
                 visibility 0s;
         }
 
-        #${UI_ID} .al-lang-option {
+        #${UI_ID} .al-dropdown-option {
             display: flex;
             align-items: center;
             gap: 9px;
@@ -943,12 +1279,12 @@
             transition: background 0.12s ease;
         }
 
-        #${UI_ID} .al-lang-option:hover {
+        #${UI_ID} .al-dropdown-option:hover {
             background: var(--al-surface-hover);
         }
 
-        #${UI_ID} .al-lang-option.active {
-            background: rgba(139, 155, 255, 0.14);
+        #${UI_ID} .al-dropdown-option.active {
+            background: rgba(115, 103, 240, 0.16);
             color: var(--al-accent-strong);
         }
 
@@ -956,9 +1292,9 @@
             height: 30px;
             padding: 0 11px;
             border-radius: 9px;
-            border: 1px solid rgba(255, 107, 107, 0.25);
+            border: 1px solid rgba(255, 107, 107, 0.28);
             background: rgba(255, 107, 107, 0.08);
-            color: #fca5a5;
+            color: var(--al-power-text);
             font-size: 11.5px;
             font-weight: 550;
             cursor: pointer;
@@ -989,7 +1325,7 @@
             justify-content: center;
             padding: 11px 14px;
             border-radius: 13px;
-            background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+            background: var(--al-card-bg);
             border: 1px solid var(--al-border);
             min-height: 60px;
         }
@@ -1015,7 +1351,7 @@
             gap: 14px;
             padding: 11px 14px;
             border-radius: 13px;
-            background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+            background: var(--al-card-bg);
             border: 1px solid var(--al-border);
             min-height: 60px;
         }
@@ -1100,7 +1436,7 @@
 
         #${UI_ID} .al-step-val-btn:hover {
             background: var(--al-surface-hover);
-            border-color: rgba(139, 155, 255, 0.55);
+            border-color: var(--al-accent);
         }
 
         #${UI_ID} .al-step-input {
@@ -1108,7 +1444,7 @@
             height: 28px;
             padding: 0 8px;
             border-radius: 8px;
-            border: 1px solid rgba(139, 155, 255, 0.65);
+            border: 1px solid var(--al-accent);
             background: var(--al-surface);
             color: var(--al-text);
             text-align: center;
@@ -1116,7 +1452,7 @@
             font-weight: 600;
             font-variant-numeric: tabular-nums;
             outline: none;
-            box-shadow: 0 0 0 3px rgba(139, 155, 255, 0.12);
+            box-shadow: 0 0 0 3px rgba(115, 103, 240, 0.16);
         }
 
         #${UI_ID} .al-step-input::-webkit-inner-spin-button,
@@ -1143,7 +1479,7 @@
             margin: 0 -6px;
             padding: 0 6px;
             scrollbar-width: thin;
-            scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+            scrollbar-color: var(--al-scrollbar) transparent;
         }
 
         #${UI_ID} .al-grid {
@@ -1179,12 +1515,12 @@
         }
 
         #${UI_ID} .al-row {
-            flex: 1 1 0;
+            flex: 1 0 auto;
             display: flex;
             align-items: center;
             justify-content: space-between;
             gap: 12px;
-            padding: 10px 12px;
+            padding: 9px 12px;
             cursor: pointer;
             transition: background 0.15s ease;
         }
@@ -1195,6 +1531,11 @@
 
         #${UI_ID} .al-row:hover {
             background: var(--al-surface-hover);
+        }
+
+        #${UI_ID} .al-row-main {
+            min-width: 0;
+            flex: 1 1 auto;
         }
 
         #${UI_ID} .al-row-title {
@@ -1210,6 +1551,99 @@
             color: var(--al-muted);
         }
 
+        #${UI_ID} .al-subcontrol {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-top: 7px;
+            padding-top: 6px;
+            border-top: 1px dashed var(--al-border);
+            cursor: default;
+            transition: opacity 0.15s ease;
+        }
+
+        #${UI_ID} .al-subcontrol.disabled {
+            opacity: 0.42;
+        }
+
+        #${UI_ID} .al-subcontrol-label {
+            font-size: 10.5px;
+            color: var(--al-muted);
+            white-space: nowrap;
+        }
+
+        #${UI_ID} .al-range {
+            -webkit-appearance: none;
+            appearance: none;
+            flex: 1 1 auto;
+            min-width: 72px;
+            height: 4px;
+            border-radius: 999px;
+            background: linear-gradient(
+                to right,
+                var(--al-accent) 0%,
+                var(--al-accent) var(--al-pct, 50%),
+                var(--al-switch-off) var(--al-pct, 50%),
+                var(--al-switch-off) 100%
+            );
+            outline: none;
+            cursor: pointer;
+        }
+
+        #${UI_ID} .al-range:disabled {
+            cursor: not-allowed;
+        }
+
+        #${UI_ID} .al-range::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            background: #ffffff;
+            border: 2px solid var(--al-accent);
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+            transition: transform 0.12s ease;
+        }
+
+        #${UI_ID} .al-range:not(:disabled)::-webkit-slider-thumb:hover {
+            transform: scale(1.15);
+        }
+
+        #${UI_ID} .al-range::-moz-range-thumb {
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            background: #ffffff;
+            border: 2px solid var(--al-accent);
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+        }
+
+        #${UI_ID} .al-range-val {
+            min-width: 48px;
+            padding: 2px 6px;
+            border-radius: 6px;
+            border: 1px solid var(--al-border);
+            background: var(--al-bg);
+            text-align: center;
+            font-size: 11px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            color: var(--al-text);
+            white-space: nowrap;
+            cursor: pointer;
+            transition: border-color 0.12s ease, background 0.12s ease;
+        }
+
+        #${UI_ID} .al-range-val:not(:disabled):hover {
+            border-color: var(--al-accent);
+            background: var(--al-surface-hover);
+        }
+
+        #${UI_ID} .al-range-val:disabled {
+            cursor: not-allowed;
+        }
+
         #${UI_ID} .al-switch {
             position: relative;
             flex-shrink: 0;
@@ -1218,7 +1652,7 @@
             padding: 0;
             border: 0;
             border-radius: 999px;
-            background: #34343a;
+            background: var(--al-switch-off);
             cursor: pointer;
             transition: background 0.18s var(--al-ease);
         }
@@ -1234,8 +1668,8 @@
             width: 14px;
             height: 14px;
             border-radius: 50%;
-            background: #b4b4bc;
-            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+            background: var(--al-knob-off);
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
             transition: transform 0.2s var(--al-ease), background 0.18s ease;
         }
 
@@ -1297,10 +1731,10 @@
         #${UI_ID} .al-foot-btn.active,
         #${UI_ID} .al-foot-btn.flashed,
         #${UI_ID} .al-foot-btn.flashed:hover {
-            background: rgba(139, 155, 255, 0.18);
-            border-color: rgba(139, 155, 255, 0.55);
+            background: rgba(115, 103, 240, 0.16);
+            border-color: rgba(115, 103, 240, 0.5);
             color: var(--al-accent-strong);
-            box-shadow: 0 0 0 2px rgba(139, 155, 255, 0.14);
+            box-shadow: 0 0 0 2px rgba(115, 103, 240, 0.14);
         }
 
         #${UI_ID} .al-reset-glyph {
@@ -1325,7 +1759,7 @@
         #${UI_ID} .al-btn.accent {
             background: var(--al-accent);
             border-color: var(--al-accent);
-            color: #0d0e1a;
+            color: var(--al-accent-fg);
             font-weight: 600;
         }
 
@@ -1419,7 +1853,7 @@
         state.pendingInputTarget = target;
 
         if (state.typingTimer) clearTimeout(state.typingTimer);
-        state.typingTimer = setTimeout(flushPendingInput, CONFIG.typingFlushMs);
+        state.typingTimer = setTimeout(flushPendingInput, state.config.typingFlushMs);
     }
 
     function shouldBufferKey(event) {
@@ -1609,6 +2043,7 @@
         cl.toggle('ai5-with-prerender', state.config.prerenderEnabled);
         cl.toggle('ai5-freeze', state.config.freezeFarEnabled);
         cl.toggle('ai5-blocks', state.config.blocksOptEnabled);
+        cl.toggle('ai5-contain', state.config.containOptEnabled);
         cl.toggle('ai5-effects-off', state.config.effectsOffEnabled);
         cl.toggle('ai5-no-anim', state.config.noAnimEnabled);
         cl.toggle('ai5-light', state.config.lightStylesEnabled);
@@ -1639,6 +2074,9 @@
     }
 
     function scan() {
+        observeThemeTargets();
+        if (state.themeMode === 'auto') applyTheme();
+
         if (state.siteDisabled) return;
 
         state.lastScanAt = performance.now();
@@ -1730,6 +2168,13 @@
             }
         }
 
+        const nextTheme = loadThemeMode();
+        if (nextTheme !== state.themeMode) {
+            state.themeMode = nextTheme;
+            applyTheme();
+            renderThemeButton();
+        }
+
         const nextLocked = Boolean(gmGet(LOCKED_KEY, true));
         if (nextLocked !== state.locked) {
             state.locked = nextLocked;
@@ -1764,6 +2209,13 @@
                     applySettings();
                 });
             }
+
+            GM_addValueChangeListener(THEME_KEY, (_n, _o, newVal) => {
+                if (!THEME_MODES.includes(newVal) || newVal === state.themeMode) return;
+                state.themeMode = newVal;
+                applyTheme();
+                renderThemeButton();
+            });
 
             GM_addValueChangeListener(LOCKED_KEY, (_n, _o, newVal) => {
                 const next = Boolean(newVal);
@@ -1803,6 +2255,7 @@
         'freezeFarEnabled',
         'prerenderEnabled',
         'blocksOptEnabled',
+        'containOptEnabled',
         'typingBoostEnabled',
         'spellcheckOffEnabled'
     ];
@@ -1821,6 +2274,23 @@
         if (!switchBtn) return;
         switchBtn.classList.toggle('on', enabled);
         switchBtn.setAttribute('aria-checked', String(enabled));
+    }
+
+    function updateTypingRangeUI() {
+        if (!state.typingRangeInput || !state.typingRangeVal || !state.typingRangeWrap) return;
+
+        const val = normalizeTypingMs(state.config.typingFlushMs);
+        state.config.typingFlushMs = val;
+
+        const idx = typingPresetIndex(val);
+        const pct = (idx / (TYPING_PRESETS.length - 1)) * 100;
+
+        state.typingRangeInput.value = String(idx);
+        state.typingRangeInput.disabled = !state.config.typingBoostEnabled;
+        state.typingRangeInput.style.setProperty('--al-pct', `${pct}%`);
+        state.typingRangeVal.disabled = !state.config.typingBoostEnabled;
+        state.typingRangeVal.textContent = `${val} ${tr('typingDelayUnit')}`;
+        state.typingRangeWrap.classList.toggle('disabled', !state.config.typingBoostEnabled);
     }
 
     function updateStatus() {
@@ -1867,7 +2337,29 @@
         btn.title = state.locked ? tr('unpinTitle') : tr('pinTitle');
     }
 
+    function themeLabel(mode) {
+        if (mode === 'light') return tr('themeLight');
+        if (mode === 'dark') return tr('themeDark');
+        return tr('themeAuto');
+    }
+
+    function renderThemeButton() {
+        const btn = state.themeBtn;
+        if (btn) {
+            btn.textContent = '';
+            btn.appendChild(createThemeSvg(state.themeMode));
+            btn.title = `${tr('themeTitle')}: ${themeLabel(state.themeMode)}`;
+        }
+        if (state.themeMenu) {
+            for (const opt of state.themeMenu.querySelectorAll('.al-dropdown-option')) {
+                opt.classList.toggle('active', opt.dataset.theme === state.themeMode);
+            }
+        }
+    }
+
     function updateUI() {
+        applyTheme();
+        renderThemeButton();
         updateDot(state.dot);
         updateDot(state.headDot);
 
@@ -1891,6 +2383,7 @@
             updateSwitch(state.switches[key], state.config[key]);
         }
 
+        updateTypingRangeUI();
         updateStatus();
     }
 
@@ -1914,25 +2407,37 @@
         state.menu.style.right = 'auto';
     }
 
+    function closeDropdowns() {
+        state.langMenu?.classList.remove('open');
+        state.themeMenu?.classList.remove('open');
+    }
+
     function setMenuOpen(open) {
         state.menuOpen = open;
 
-        if (open) placePanel();
+        if (open) {
+            applyTheme();
+            placePanel();
+        }
         if (state.menu) state.menu.classList.toggle('open', open);
         if (state.root) state.root.classList.toggle('menu-open', open);
-        if (!open && state.langMenu) state.langMenu.classList.remove('open');
+        if (!open) closeDropdowns();
 
         clearInterval(state.statusTimer);
         state.statusTimer = null;
 
-        if (open && !state.siteDisabled) {
-            syncGlobalFromStorage();
-            scan();
-            updateStatus();
+        if (open) {
             state.statusTimer = setInterval(() => {
                 syncGlobalFromStorage();
-                updateStatus();
+                if (state.themeMode === 'auto') applyTheme();
+                if (!state.siteDisabled) updateStatus();
             }, CONFIG.statusRefreshMs);
+
+            if (!state.siteDisabled) {
+                syncGlobalFromStorage();
+                scan();
+                updateStatus();
+            }
         }
     }
 
@@ -1942,20 +2447,22 @@
         state.root?.remove();
         state.root = null;
         createUI();
-        if (!state.siteDisabled && state.menuOpen) {
-            syncGlobalFromStorage();
-            scan();
-            updateStatus();
-            state.statusTimer = setInterval(() => {
-                syncGlobalFromStorage();
-                updateStatus();
-            }, CONFIG.statusRefreshMs);
+        if (state.menuOpen) {
+            setMenuOpen(true);
         }
     }
 
     function switchLanguage(code) {
         gmSet(LANGUAGE_KEY, code);
         rebuildUI();
+    }
+
+    function switchTheme(mode) {
+        state.themeMode = THEME_MODES.includes(mode) ? mode : 'auto';
+        gmSet(THEME_KEY, state.themeMode);
+        applyTheme();
+        renderThemeButton();
+        closeDropdowns();
     }
 
     function createGithubLink() {
@@ -1973,6 +2480,49 @@
         return link;
     }
 
+    function createThemeSelector() {
+        const wrap = document.createElement('div');
+        wrap.className = 'al-theme';
+
+        const btn = document.createElement('button');
+        btn.className = 'al-theme-btn';
+        btn.type = 'button';
+        btn.setAttribute('aria-label', tr('themeTitle'));
+        state.themeBtn = btn;
+
+        const menu = document.createElement('div');
+        menu.className = 'al-dropdown-menu';
+        state.themeMenu = menu;
+
+        for (const mode of THEME_MODES) {
+            const option = document.createElement('button');
+            option.className = 'al-dropdown-option';
+            option.type = 'button';
+            option.dataset.theme = mode;
+
+            const label = document.createElement('span');
+            label.textContent = themeLabel(mode);
+
+            option.append(createThemeSvg(mode), label);
+            option.addEventListener('click', (e) => {
+                e.stopPropagation();
+                switchTheme(mode);
+            });
+            menu.append(option);
+        }
+
+        btn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (event.detail > 0) btn.blur();
+            const willOpen = !menu.classList.contains('open');
+            closeDropdowns();
+            if (willOpen) menu.classList.add('open');
+        });
+
+        wrap.append(btn, menu);
+        return wrap;
+    }
+
     function createLanguageSelector() {
         const wrap = document.createElement('div');
         wrap.className = 'al-lang';
@@ -1988,12 +2538,12 @@
         btn.setAttribute('aria-label', tr('langTitle'));
 
         const menu = document.createElement('div');
-        menu.className = 'al-lang-menu';
+        menu.className = 'al-dropdown-menu';
         state.langMenu = menu;
 
         for (const [code, language] of Object.entries(LANGUAGES)) {
             const option = document.createElement('button');
-            option.className = 'al-lang-option';
+            option.className = 'al-dropdown-option';
             option.type = 'button';
 
             const label = document.createElement('span');
@@ -2011,7 +2561,9 @@
         btn.addEventListener('click', (event) => {
             event.stopPropagation();
             if (event.detail > 0) btn.blur();
-            menu.classList.toggle('open');
+            const willOpen = !menu.classList.contains('open');
+            closeDropdowns();
+            if (willOpen) menu.classList.add('open');
         });
 
         wrap.append(btn, menu);
@@ -2215,11 +2767,63 @@
         return card;
     }
 
+    function createTypingSlider() {
+        const sub = document.createElement('div');
+        sub.className = 'al-subcontrol';
+        sub.addEventListener('click', (e) => e.stopPropagation());
+
+        const label = document.createElement('span');
+        label.className = 'al-subcontrol-label';
+        label.textContent = tr('typingDelayLabel');
+
+        const range = document.createElement('input');
+        range.className = 'al-range';
+        range.type = 'range';
+        range.min = '0';
+        range.max = String(TYPING_PRESETS.length - 1);
+        range.step = '1';
+        range.setAttribute('aria-label', tr('typingDelayLabel'));
+
+        const valBtn = document.createElement('button');
+        valBtn.className = 'al-range-val';
+        valBtn.type = 'button';
+        valBtn.title = tr('typingResetTitle');
+
+        range.addEventListener('input', () => {
+            const preset = TYPING_PRESETS[Number(range.value)] ?? DEFAULT_TYPING_MS;
+            state.config.typingFlushMs = preset;
+            updateTypingRangeUI();
+        });
+
+        range.addEventListener('change', () => {
+            const preset = TYPING_PRESETS[Number(range.value)] ?? DEFAULT_TYPING_MS;
+            state.config.typingFlushMs = preset;
+            saveConfig('typingFlushMs');
+            updateTypingRangeUI();
+        });
+
+        valBtn.addEventListener('click', () => {
+            if (!state.config.typingBoostEnabled) return;
+            state.config.typingFlushMs = DEFAULT_TYPING_MS;
+            saveConfig('typingFlushMs');
+            updateTypingRangeUI();
+        });
+
+        state.typingRangeWrap = sub;
+        state.typingRangeInput = range;
+        state.typingRangeVal = valBtn;
+
+        sub.append(label, range, valBtn);
+        return sub;
+    }
+
     function createSettingRow(key) {
         const row = document.createElement('div');
         row.className = 'al-row';
 
         const wrap = document.createElement('div');
+        wrap.className = 'al-row-main';
+
         const titleEl = document.createElement('div');
         titleEl.className = 'al-row-title';
         titleEl.textContent = trSetting(key, 'title');
@@ -2229,6 +2833,10 @@
         descEl.textContent = trSetting(key, 'desc');
 
         wrap.append(titleEl, descEl);
+
+        if (key === 'typingBoostEnabled') {
+            wrap.append(createTypingSlider());
+        }
 
         const switchBtn = document.createElement('button');
         switchBtn.className = 'al-switch';
@@ -2247,7 +2855,7 @@
         };
 
         row.addEventListener('click', (event) => {
-            if (event.target.closest('.al-switch')) return;
+            if (event.target.closest('.al-switch') || event.target.closest('.al-subcontrol')) return;
             toggle();
         });
         switchBtn.addEventListener('click', toggle);
@@ -2402,8 +3010,9 @@
         state.globalUIEventsBound = true;
 
         document.addEventListener('click', () => {
-            if (state.langMenu) state.langMenu.classList.remove('open');
+            closeDropdowns();
             if (state.menuOpen) setMenuOpen(false);
+            scheduleThemeCheck(true);
         });
 
         document.addEventListener('keydown', (event) => {
@@ -2423,8 +3032,13 @@
 
         state.switches = {};
         state.langMenu = null;
+        state.themeMenu = null;
+        state.themeBtn = null;
         state.collapseBtn = null;
         state.lockBtn = null;
+        state.typingRangeWrap = null;
+        state.typingRangeInput = null;
+        state.typingRangeVal = null;
 
         const root = document.createElement('div');
         root.id = UI_ID;
@@ -2475,7 +3089,7 @@
 
         const headGroup = document.createElement('div');
         headGroup.className = 'al-head-group';
-        headGroup.append(createGithubLink(), createLanguageSelector());
+        headGroup.append(createGithubLink(), createThemeSelector(), createLanguageSelector());
         headActions.append(headGroup);
 
         if (!state.siteDisabled) {
@@ -2561,7 +3175,7 @@
 
         panel.addEventListener('click', (event) => {
             event.stopPropagation();
-            if (state.langMenu) state.langMenu.classList.remove('open');
+            closeDropdowns();
         });
 
         setupDrag(trigger, root);
@@ -2605,6 +3219,7 @@
     function init() {
         registerTampermonkeyCommand();
         setupCrossTabSync();
+        setupThemeWatcher();
 
         if (state.siteDisabled) {
             injectCSS(UI_CSS);
@@ -2625,6 +3240,8 @@
         if (document.readyState === 'loading') {
             document.addEventListener('DOMContentLoaded', () => {
                 if (state.root) clampPosition(state.root);
+                observeThemeTargets();
+                scheduleThemeCheck(true);
                 scan();
             }, { once: true });
         }
@@ -2636,12 +3253,14 @@
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {
                 syncGlobalFromStorage();
+                scheduleThemeCheck(false);
                 scan();
             }
         });
 
         window.addEventListener('focus', () => {
             syncGlobalFromStorage();
+            scheduleThemeCheck(false);
             scan();
         });
 

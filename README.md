@@ -5,7 +5,7 @@
 
 Lightweight userscript for eliminating UI lag, 2–3 FPS typing delays, and scroll stutters in long AI chat sessions.
 
-`Google AI Studio` `Gemini` `ChatGPT` `Claude` `DeepSeek` `Kimi`
+`Google AI Studio` `Gemini` `ChatGPT` `Claude` `DeepSeek` `Kimi` `Grok` `Perplexity` `Qwen`
 
 <a href="https://github.com/Greedeks/AI-OptiChat/releases/latest">
   <picture>
@@ -34,9 +34,9 @@ Lightweight userscript for eliminating UI lag, 2–3 FPS typing delays, and scro
 
 ## What it does
 
-Long AI conversations pile up thousands of DOM nodes, huge syntax-highlighted code blocks, Markdown tables, shadows, and blur layers. Eventually, scrolling starts stuttering, the browser tab burns CPU/GPU, and typing in a long thread (especially on **Google AI Studio** or **Gemini**) drops to **2–3 FPS** — letters appear seconds after you press the keys.
+Long AI conversations pile up thousands of DOM nodes, huge syntax-highlighted code blocks, Markdown tables, shadows, and blur layers. Eventually, opening or scrolling a thread starts stuttering, the browser tab burns CPU/GPU, and typing in a long chat (especially on **Google AI Studio** or **Gemini**) drops to **2–3 FPS** — letters appear seconds after you press the keys.
 
-**AI OptiChat** removes these bottlenecks in real time without breaking chat buttons, message collapsing, or page layout.
+**AI OptiChat** applies lightweight styles at `document-body` and removes rendering bottlenecks from the very first frame without breaking chat buttons, message collapsing, or page layout.
 
 ## Installation
 
@@ -50,10 +50,11 @@ Updates are delivered automatically from GitHub Releases.
 Settings are split into **per-site** options (saved independently for each domain) and **global** options (synced across all sites and open tabs).
 
 ### Per-Site Settings
-- **Skip off-screen messages** – When a long chat freezes or jerks while scrolling, the browser is still recalculating layout for hundreds of old messages far above the screen. This applies `content-visibility: auto` to distant turns so the browser skips rendering them until you scroll back.
-- **Pre-render nearby turns** – Prevents sudden scroll jumps and broken interactive buttons when off-screen skipping is active. Uses an `IntersectionObserver` with a `1600px` margin around your viewport to prepare adjacent messages before they enter the screen.
+- **Skip off-screen messages** – When a long chat freezes while opening or jerks while scrolling, the browser is recalculating layout for hundreds of old messages far above the screen. Applies `content-visibility: auto` to off-screen turns from the first frame so the browser skips rendering them until you scroll back.
+- **Pre-render nearby turns** – Prevents sudden scroll jumps and broken interactive buttons when off-screen skipping is active. Uses an `IntersectionObserver` with an `800px` margin around your viewport (plus `:focus-within` protection when interacting with code blocks) to prepare adjacent messages smoothly.
 - **Optimize code & tables** – Massive AI responses packed with code blocks and large Markdown tables slow down rendering even in smaller threads. Defers layout and painting for `<pre>` and `<table>` blocks outside the visible area.
-- **Smooth typing** – Fixes the **2–3 FPS typing lag** in huge chats, where every single keystroke triggers a heavy page re-render and characters appear with a painful delay. Intercepts and batches rapid `<textarea>` input events (~`240ms`), letting you type smoothly at full speed while updating the page once you pause or hit Enter.
+- **Isolate message layout** – Applies `contain: layout style` to message turns so live token streaming at the bottom of a thread does not trigger expensive layout reflows across neighboring messages.
+- **Smooth typing** – Fixes the **2–3 FPS typing lag** in huge chats, where every single keystroke triggers a heavy page re-render and characters appear with a painful delay. Intercepts and batches rapid `<textarea>` input events with a configurable preset slider (`120 / 180 / 240 / 320 / 400 ms`, default `240 ms` with 1-click reset).
 - **Disable spellcheck** – Sets `spellcheck="false"` on chat inputs so the browser stops running live spellchecking and underline recalculations on long prompts.
 
 ### Global Settings
@@ -65,8 +66,9 @@ Settings are split into **per-site** options (saved independently for each domai
 
 ### Widget & Automation
 - **Auto-activate threshold** – Keep optimizations always on (`0`), or set a message threshold (`1–1000`) so short chats stay untouched and optimizations engage automatically only when a conversation grows large.
+- **Adaptive theme** – Automatically matches the active site's dark or light theme (reacting to live theme switches) or can be manually locked to **Dark** / **Light**.
 - **Floating widget** – Compact control pill that can be collapsed into **Mini mode** (a subtle dot), **Unlocked** to drag anywhere on screen, or **Disabled** completely for a specific site.
-- **Multi-language & Cross-tab sync** – Automatically matches your browser language (with instant manual switching in the header) and syncs global settings across all open tabs.
+- **Multi-language & Cross-tab sync** – Automatically matches your browser language (with instant manual switching in the header) and syncs global settings, theme, and widget state across all open tabs.
 
 
 </br>
