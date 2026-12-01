@@ -669,10 +669,14 @@
         turnObserver: null,
         themeObserver: null,
         themeObservedTargets: new WeakSet(),
+        themeTargets: [],
+        themeSig: '',
+        themeIsLight: false,
+        themeAt: 0,
         themeRaf: 0,
         themeTimer: null,
         scroller: null,
-        observed: new WeakSet(),
+        observed: new Set(),
         imgDone: new WeakSet(),
         scanQueued: false,
         lastScanAt: 0,
@@ -826,9 +830,25 @@
         }
     }
 
-    function applyTheme() {
+ function detectPageIsLightCached(force = false) {
+        const h = document.documentElement;
+        const b = document.body;
+        const sig = `${h.className}|${b?.className || ''}|${h.getAttribute('data-theme') || ''}|${b?.getAttribute('data-theme') || ''}|${h.getAttribute('data-color-mode') || ''}`;
+        const now = performance.now();
+
+        if (!force && sig === state.themeSig && now - state.themeAt < 1000) {
+            return state.themeIsLight;
+        }
+
+        state.themeSig = sig;
+        state.themeAt = now;
+        state.themeIsLight = detectPageIsLight();
+        return state.themeIsLight;
+    }
+
+    function applyTheme(force = false) {
         if (!state.root) return;
-        const isLight = state.themeMode === 'light' || (state.themeMode === 'auto' && detectPageIsLight());
+        const isLight = state.themeMode === 'light' || (state.themeMode === 'auto' && detectPageIsLightCached(force));
         state.root.classList.toggle('theme-light', isLight);
     }
 
@@ -838,32 +858,37 @@
         if (!state.themeRaf) {
             state.themeRaf = requestAnimationFrame(() => {
                 state.themeRaf = 0;
-                applyTheme();
+                applyTheme(true);
             });
         }
 
         if (withTransitionCheck) {
             clearTimeout(state.themeTimer);
-            state.themeTimer = setTimeout(applyTheme, 320);
+            state.themeTimer = setTimeout(() => applyTheme(true), 320);
         }
     }
 
     function observeThemeTargets() {
         if (!state.themeObserver) return;
+
+        // MutationObserver has no .unobserve(); reset if any tracked node was detached
+        if (state.themeTargets.some(el => !el.isConnected)) {
+            state.themeObserver.disconnect();
+            state.themeObservedTargets = new WeakSet();
+            state.themeTargets = [];
+        }
+
         const attrs = ['class', 'style', ...THEME_ATTRS];
-        const dynamicTargets = document.querySelectorAll(
-            'ms-app, chat-app, mat-sidenav-container, bard-sidenav-container, app-root, main, #root, #app, .theme-wrapper, .ant-layout, [data-theme], [data-color-mode], .chat-history, infinite-scroller, ms-autoscroll-container'
-        );
         const targets = [
             document.documentElement,
             document.body,
-            document.body?.firstElementChild,
-            ...dynamicTargets
+            document.querySelector('ms-app, chat-app, app-root, #root, #app, main')
         ];
 
         for (const el of targets) {
             if (!el || el === state.root || state.root?.contains(el) || state.themeObservedTargets.has(el)) continue;
             state.themeObservedTargets.add(el);
+            state.themeTargets.push(el);
             state.themeObserver.observe(el, { attributes: true, attributeFilter: attrs });
         }
     }
@@ -2019,7 +2044,7 @@
             state.observer = null;
         }
         state.scroller = null;
-        state.observed = new WeakSet();
+        state.observed.clear();
         clearNearClasses();
     }
 
@@ -2043,7 +2068,7 @@
             if (state.observer) state.observer.disconnect();
 
             state.scroller = scroller;
-            state.observed = new WeakSet();
+            state.observed.clear();
             state.observer = new IntersectionObserver((entries) => {
                 for (const entry of entries) {
                     entry.target.classList.toggle('ai5-near', entry.isIntersecting);
@@ -2053,6 +2078,13 @@
                 rootMargin: `${CONFIG.prerenderMarginPx}px 0px`,
                 threshold: 0
             });
+        } else {
+            for (const el of state.observed) {
+                if (!el.isConnected) {
+                    state.observer.unobserve(el);
+                    state.observed.delete(el);
+                }
+            }
         }
 
         for (const turn of turns) {
@@ -2512,7 +2544,7 @@
     function switchTheme(mode) {
         state.themeMode = THEME_MODES.includes(mode) ? mode : 'auto';
         gmSet(THEME_KEY, state.themeMode);
-        applyTheme();
+        applyTheme(true);
         renderThemeButton();
         closeDropdowns();
     }
