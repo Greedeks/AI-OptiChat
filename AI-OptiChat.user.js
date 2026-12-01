@@ -1,5 +1,4 @@
 // ==UserScript==
-// @author       Greedeks
 // @name         AI OptiChat
 // @namespace    https://github.com/Greedeks/AI-OptiChat
 // @homepageURL  https://github.com/Greedeks/AI-OptiChat
@@ -9,6 +8,8 @@
 // @version      1.0
 // @description  Optimization & anti-lag for long AI chats (skip off-screen messages, input batching, light styles)
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%23121214'/><circle cx='32' cy='32' r='13' fill='%238b9bff'/></svg>
+// @author       Greedeks
+// @license      BSD-3-Clause
 // @match        https://aistudio.google.com/*
 // @match        https://*.aistudio.google.com/*
 // @match        https://gemini.google.com/*
@@ -24,7 +25,7 @@
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_registerMenuCommand
-// @run-at       document-idle
+// @run-at       document-body
 // ==/UserScript==
 
 (() => {
@@ -90,6 +91,7 @@
         blockIntrinsicHeight: '240px',
         prerenderMarginPx: 1600,
         scanMs: 2000,
+        scanThrottleMs: 80,
         statusRefreshMs: 1000
     };
 
@@ -509,9 +511,12 @@
         threadMaxCount: 0,
 
         observer: null,
+        turnObserver: null,
         scroller: null,
         observed: new WeakSet(),
         imgDone: new WeakSet(),
+        scanQueued: false,
+        lastScanAt: 0,
 
         pendingInputTarget: null,
         typingTimer: null,
@@ -553,14 +558,14 @@
     const SAFE_ANIM_CHILDREN = ' :is(p, pre, code, table, span, a, img, svg, li, blockquote)';
 
     const OPT_CSS = `
-        ${turnSel(`${A}.ai5-freeze.ai5-with-prerender`, '.ai5-far')},
+        ${turnSel(`${A}.ai5-freeze.ai5-with-prerender`, ':not(.ai5-near)')},
         ${turnSel(`${A}.ai5-freeze:not(.ai5-with-prerender)`)} {
             content-visibility: auto;
             contain-intrinsic-size: auto ${CONFIG.intrinsicHeight};
         }
 
-        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, '.ai5-far pre')},
-        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, '.ai5-far table')},
+        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, ':not(.ai5-near) pre')},
+        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, ':not(.ai5-near) table')},
         ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' pre')},
         ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' table')} {
             content-visibility: auto;
@@ -1516,9 +1521,9 @@
         return null;
     }
 
-    function clearFarClasses() {
-        for (const node of document.querySelectorAll('.ai5-far')) {
-            node.classList.remove('ai5-far');
+    function clearNearClasses() {
+        for (const node of document.querySelectorAll('.ai5-near')) {
+            node.classList.remove('ai5-near');
         }
     }
 
@@ -1529,7 +1534,7 @@
         }
         state.scroller = null;
         state.observed = new WeakSet();
-        clearFarClasses();
+        clearNearClasses();
     }
 
     function syncPrerender(turns) {
@@ -1555,7 +1560,7 @@
             state.observed = new WeakSet();
             state.observer = new IntersectionObserver((entries) => {
                 for (const entry of entries) {
-                    entry.target.classList.toggle('ai5-far', !entry.isIntersecting);
+                    entry.target.classList.toggle('ai5-near', entry.isIntersecting);
                 }
             }, {
                 root: scroller,
@@ -1636,6 +1641,8 @@
     function scan() {
         if (state.siteDisabled) return;
 
+        state.lastScanAt = performance.now();
+
         const turns = queryTurns();
         state.turns = turns;
 
@@ -1659,6 +1666,55 @@
         }
 
         if (state.menuOpen) updateStatus();
+    }
+
+    function scheduleScan() {
+        if (state.siteDisabled || state.scanQueued) return;
+        state.scanQueued = true;
+
+        const run = () => {
+            state.scanQueued = false;
+            scan();
+        };
+
+        const elapsed = performance.now() - state.lastScanAt;
+        if (elapsed >= CONFIG.scanThrottleMs) {
+            queueMicrotask(run);
+        } else {
+            setTimeout(run, CONFIG.scanThrottleMs - elapsed);
+        }
+    }
+
+    function setupTurnObserver() {
+        const target = document.body || document.documentElement;
+        if (!target || state.turnObserver) return;
+
+        state.turnObserver = new MutationObserver((mutations) => {
+            for (const mutation of mutations) {
+                if (!mutation.addedNodes.length && !mutation.removedNodes.length) continue;
+
+                const parent = mutation.target;
+                if (parent instanceof Element) {
+                    if (state.root && (parent === state.root || state.root.contains(parent))) continue;
+                    if (parent.closest(TURN_SELECTOR_ALL)) continue;
+                }
+
+                for (const node of mutation.addedNodes) {
+                    if (node.nodeType === 1 && node !== state.root) {
+                        scheduleScan();
+                        return;
+                    }
+                }
+                for (const node of mutation.removedNodes) {
+                    if (node.nodeType === 1 && node !== state.root) {
+                        scheduleScan();
+                        return;
+                    }
+                }
+            }
+        });
+
+        state.turnObserver.observe(target, { childList: true, subtree: true });
     }
 
     function syncGlobalFromStorage() {
@@ -2564,6 +2620,14 @@
         scan();
         applySettings();
         watchUIPresence();
+        setupTurnObserver();
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', () => {
+                if (state.root) clampPosition(state.root);
+                scan();
+            }, { once: true });
+        }
 
         state.scanTimer = setInterval(() => {
             if (document.visibilityState === 'visible') scan();
