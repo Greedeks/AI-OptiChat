@@ -1,0 +1,2589 @@
+// ==UserScript==
+// @author       Greedeks
+// @name         AI OptiChat
+// @namespace    https://github.com/Greedeks/AI-OptiChat
+// @homepageURL  https://github.com/Greedeks/AI-OptiChat
+// @supportURL   https://github.com/Greedeks/AI-OptiChat/issues
+// @downloadURL  https://github.com/Greedeks/AI-OptiChat/releases/latest/download/AI-OptiChat.user.js
+// @updateURL    https://github.com/Greedeks/AI-OptiChat/releases/latest/download/AI-OptiChat.user.js
+// @version      1.0
+// @description  Optimization & anti-lag for long AI chats (skip off-screen messages, input batching, light styles)
+// @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%23121214'/><circle cx='32' cy='32' r='13' fill='%238b9bff'/></svg>
+// @match        https://aistudio.google.com/*
+// @match        https://*.aistudio.google.com/*
+// @match        https://gemini.google.com/*
+// @match        https://chatgpt.com/*
+// @match        https://claude.ai/*
+// @match        https://chat.deepseek.com/*
+// @match        https://kimi.com/*
+// @match        https://*.kimi.com/*
+// @match        https://kimi.ai/*
+// @match        https://*.kimi.ai/*
+// @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_registerMenuCommand
+// @run-at       document-idle
+// ==/UserScript==
+
+(() => {
+    'use strict';
+
+    // #region Configuration & Site Profiles
+    const BUILD_VERSION = '1.0';
+    const REPO_URL = 'https://github.com/Greedeks/AI-OptiChat';
+    const STORAGE_PREFIX = 'aiOptiChat_';
+    const UI_ID = 'ai-optichat';
+    const EDGE = 8;
+    const DEFAULT_POS = { r: 18, b: 16 };
+    const MAX_THRESHOLD = 1000;
+
+    const SITE_SCOPED_KEYS = new Set([
+        'freezeFarEnabled',
+        'prerenderEnabled',
+        'blocksOptEnabled',
+        'typingBoostEnabled',
+        'spellcheckOffEnabled'
+    ]);
+
+    const GLOBAL_SYNC_KEYS = [
+        'minTurns',
+        'effectsOffEnabled',
+        'noAnimEnabled',
+        'lightStylesEnabled',
+        'compactCodeEnabled',
+        'lazyImagesEnabled'
+    ];
+
+    const settingStorageKey = name => (
+        SITE_SCOPED_KEYS.has(name)
+            ? `${STORAGE_PREFIX}${location.hostname}:${name}`
+            : `${STORAGE_PREFIX}global:${name}`
+    );
+
+    const DISABLED_KEY = `${STORAGE_PREFIX}${location.hostname}:disabled`;
+    const POS_KEY = `${STORAGE_PREFIX}ui_pos`;
+    const LOCKED_KEY = `${STORAGE_PREFIX}ui_locked`;
+    const COLLAPSED_KEY = `${STORAGE_PREFIX}ui_collapsed`;
+    const LANGUAGE_KEY = `${STORAGE_PREFIX}global:language`;
+
+    const HAS_TEXTAREA_INPUT = !/(^|\.)(claude\.ai|chatgpt\.com)$/.test(location.hostname);
+
+    const BASE_DEFAULTS = {
+        minTurns: 0,
+        freezeFarEnabled: true,
+        prerenderEnabled: true,
+        blocksOptEnabled: false,
+        typingBoostEnabled: HAS_TEXTAREA_INPUT,
+        spellcheckOffEnabled: false,
+        effectsOffEnabled: true,
+        noAnimEnabled: true,
+        lightStylesEnabled: true,
+        compactCodeEnabled: false,
+        lazyImagesEnabled: true
+    };
+
+    const CONFIG = {
+        typingFlushMs: 240,
+        intrinsicHeight: '600px',
+        blockIntrinsicHeight: '240px',
+        prerenderMarginPx: 1600,
+        scanMs: 2000,
+        statusRefreshMs: 1000
+    };
+
+    const SITE_PROFILES = [
+        {
+            match: /aistudio\.google\.com$/,
+            turns: ['ms-chat-turn'],
+            scroller: 'ms-autoscroll-container'
+        },
+        {
+            match: /gemini\.google\.com$/,
+            turns: ['.conversation-container'],
+            count: () => document.querySelectorAll('user-query, model-response').length,
+            scroller: 'infinite-scroller.chat-history'
+        },
+        {
+            match: /claude\.ai$/,
+            turns: ['div[data-testid="transcript-row"]'],
+            count: () => {
+                let max = -1;
+                for (const row of document.querySelectorAll('div[data-testid="transcript-row"][data-rs-index]')) {
+                    const index = Number(row.getAttribute('data-rs-index'));
+                    if (index > max) max = index;
+                }
+                return max + 1;
+            },
+            scroller: '[data-autoscroll-container="true"]',
+            defaults: { freezeFarEnabled: false, prerenderEnabled: false, lazyImagesEnabled: false }
+        },
+        {
+            match: /chatgpt\.com$/,
+            turns: ['div[data-virtualized-turn]', '[data-testid^="conversation-turn"]'],
+            count: () => {
+                let max = -1;
+                for (const node of document.querySelectorAll('[data-content-search-turn-key]')) {
+                    const match = /^fallback-turn-(\d+)$/.exec(node.getAttribute('data-content-search-turn-key') || '');
+                    if (match && Number(match[1]) > max) max = Number(match[1]);
+                }
+                const inDom = document.querySelectorAll('div[data-virtualized-turn], [data-testid^="conversation-turn"]').length;
+                const roles = document.querySelectorAll('[data-conversation-role], [data-message-author-role]').length;
+                const current = Math.max((max + 1) * 2, inDom * 2, roles);
+
+                if (state.lastPath !== location.pathname) {
+                    state.lastPath = location.pathname;
+                    state.threadMaxCount = current;
+                } else {
+                    state.threadMaxCount = Math.max(state.threadMaxCount, current);
+                }
+                return state.threadMaxCount;
+            },
+            scroller: '.thread-scroll-container',
+            defaults: { freezeFarEnabled: false, prerenderEnabled: false, lazyImagesEnabled: false }
+        },
+        {
+            match: /deepseek\.com$/,
+            turns: ['.ds-message'],
+            defaults: { freezeFarEnabled: false, prerenderEnabled: false }
+        },
+        {
+            match: /(^|\.)kimi\.(com|ai)$/,
+            turns: ['.chat-content-item'],
+            scroller: '.chat-detail-main',
+            defaults: { freezeFarEnabled: false, prerenderEnabled: false }
+        }
+    ];
+
+    const SITE = SITE_PROFILES.find(profile => profile.match.test(location.hostname)) ?? {
+        turns: ['ms-chat-turn', 'article[data-testid^="conversation-turn"]', '.ds-message']
+    };
+
+    const TURN_SELECTORS = SITE.turns;
+    const TURN_SELECTOR_ALL = TURN_SELECTORS.join(',');
+    const DEFAULTS = { ...BASE_DEFAULTS, ...(SITE.defaults ?? {}) };
+
+    const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock']);
+    const PASSTHROUGH_KEYS = new Set(['Enter', 'Escape', 'Tab', 'ArrowUp', 'ArrowDown', '@', '/']);
+    const BUFFERED_KEYS = new Set([
+        'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'Home', 'End', ' '
+    ]);
+    const BUFFERED_INPUT_TYPES = new Set([
+        'insertText', 'deleteContentBackward', 'deleteContentForward'
+    ]);
+    // #endregion
+
+    // #region Storage & Localization
+    function gmGet(key, fallback) {
+        try {
+            if (typeof GM_getValue === 'function') return GM_getValue(key, fallback);
+        } catch {}
+        return fallback;
+    }
+
+    function gmSet(key, value) {
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(key, value);
+        } catch {}
+    }
+
+    const LANGUAGES = {
+        ru: {
+            name: 'Русский',
+            strings: {
+                title: 'AI OptiChat',
+                buildLabel: `Build ${BUILD_VERSION}`,
+                mini: 'Мини-вид',
+                miniTitle: 'Свернуть нижнюю кнопку в компактную точку',
+                disable: '⏻ Откл.',
+                disableTitle: 'Полностью отключить на этом сайте и перезагрузить',
+                disabledTrigger: 'AI OptiChat · откл.',
+                messages: 'Сообщений в чате',
+                thresholdTitle: 'Автозапуск оптимизаций',
+                thresholdDesc: 'Включать от N сообщений (0 = всегда)',
+                always: 'Всегда',
+                reset: 'Сбросить',
+                thresholdInputTitle: `Нажмите, чтобы ввести число вручную (0–${MAX_THRESHOLD})`,
+                thresholdResetTitle: 'Сбросить порог на Всегда (0)',
+                stepHint: 'Клик ±10 · Shift+клик ±50',
+                decrease: 'Уменьшить',
+                increase: 'Увеличить',
+                siteSettings: 'Для сайта',
+                globalSettings: 'Для всех сайтов',
+                unpinBtn: 'Открепить',
+                unpinTitle: 'Разрешить перетаскивание кнопки по экрану',
+                pinBtn: 'Закрепить',
+                pinTitle: 'Зафиксировать кнопку на месте, чтобы не сдвигать случайно',
+                resetPosition: 'Сброс позиции',
+                resetPositionTitle: 'Вернуть кнопку в правый нижний угол по умолчанию',
+                resetSettings: 'Настройки по умолчанию',
+                resetSettingsTitle: 'Вернуть настройки этого сайта к стандартным (по умолчанию)',
+                disabledNote: 'Скрипт полностью отключён на этом сайте: оптимизации и перехват ввода не работают.',
+                enableReload: 'Включить и перезагрузить',
+                triggerLockedTitle: 'Нажмите, чтобы открыть настройки (кнопка закреплена)',
+                triggerUnlockedTitle: 'Перетащите в нужное место, затем нажмите «Закрепить» в меню',
+                langTitle: 'Сменить язык',
+                githubTitle: 'Открыть репозиторий на GitHub',
+                tmEnable: 'Включить AI OptiChat и перезагрузить',
+                tmDisable: 'Отключить AI OptiChat полностью и перезагрузить',
+                settings: {
+                    freezeFarEnabled: [
+                        'Пропуск далёких сообщений',
+                        'Не отрисовывает старые сообщения вне экрана для плавного скролла'
+                    ],
+                    prerenderEnabled: [
+                        'Предрендер у экрана',
+                        'Заранее готовит соседние сообщения — убирает прыжки и чинит кнопки'
+                    ],
+                    blocksOptEnabled: [
+                        'Облегчить код и таблицы',
+                        'Отложенная отрисовка длинных блоков кода и больших таблиц'
+                    ],
+                    typingBoostEnabled: [
+                        'Плавный ввод текста',
+                        HAS_TEXTAREA_INPUT
+                            ? 'Пакетирует события ввода и убирает 5 FPS при наборе в длинном чате'
+                            : 'На этом сайте rich-поле ввода — пакетный буфер не нужен'
+                    ],
+                    spellcheckOffEnabled: [
+                        'Отключить орфографию',
+                        'Убирает проверку правописания для более лёгкого ввода текста'
+                    ],
+                    effectsOffEnabled: [
+                        'Убрать размытие фона',
+                        'Отключает тяжёлый blur у панелей и снижает нагрузку на видеокарту'
+                    ],
+                    noAnimEnabled: [
+                        'Отключить лишние анимации',
+                        'Убирает декоративные эффекты в сообщениях без поломки сворачивания'
+                    ],
+                    lightStylesEnabled: [
+                        'Убрать тени сообщений',
+                        'Облегчает прорисовку карточек в чате, не ломая кнопки'
+                    ],
+                    compactCodeEnabled: [
+                        'Сворачивать длинный код',
+                        'Ограничивает высоту длинных вставок кода полосой прокрутки'
+                    ],
+                    lazyImagesEnabled: [
+                        'Ленивая загрузка картинок',
+                        'Загружает изображения в чате только при приближении к экрану'
+                    ]
+                }
+            }
+        },
+        en: {
+            name: 'English',
+            strings: {
+                title: 'AI OptiChat',
+                buildLabel: `Build ${BUILD_VERSION}`,
+                mini: 'Mini mode',
+                miniTitle: 'Collapse the floating button into a small dot',
+                disable: '⏻ Off',
+                disableTitle: 'Disable completely on this site and reload',
+                disabledTrigger: 'AI OptiChat · off',
+                messages: 'Messages in chat',
+                thresholdTitle: 'Auto-activate',
+                thresholdDesc: 'Enable from N messages (0 = always)',
+                always: 'Always',
+                reset: 'Reset',
+                thresholdInputTitle: `Click to type a number (0–${MAX_THRESHOLD})`,
+                thresholdResetTitle: 'Reset threshold to Always (0)',
+                stepHint: 'Click ±10 · Shift+click ±50',
+                decrease: 'Decrease',
+                increase: 'Increase',
+                siteSettings: 'For this site',
+                globalSettings: 'For all sites',
+                unpinBtn: 'Unlock',
+                unpinTitle: 'Allow dragging the floating button freely',
+                pinBtn: 'Lock',
+                pinTitle: 'Lock the button in place to prevent accidental drags',
+                resetPosition: 'Reset position',
+                resetPositionTitle: 'Move the button back to bottom-right',
+                resetSettings: 'Default settings',
+                resetSettingsTitle: 'Restore default settings for this site',
+                disabledNote: 'The script is completely disabled on this site. Optimizations and input buffering are off.',
+                enableReload: 'Enable and reload',
+                triggerLockedTitle: 'Click to open settings (button locked)',
+                triggerUnlockedTitle: 'Drag anywhere, then click Lock in the menu',
+                langTitle: 'Change language',
+                githubTitle: 'Open GitHub repository',
+                tmEnable: 'Enable AI OptiChat and reload',
+                tmDisable: 'Disable AI OptiChat completely and reload',
+                settings: {
+                    freezeFarEnabled: [
+                        'Skip off-screen messages',
+                        'Skips rendering distant messages off-screen for smoother scrolling'
+                    ],
+                    prerenderEnabled: [
+                        'Pre-render nearby turns',
+                        'Prepares adjacent messages ahead to prevent jumps and broken buttons'
+                    ],
+                    blocksOptEnabled: [
+                        'Optimize code & tables',
+                        'Defers rendering of long code blocks and large markdown tables'
+                    ],
+                    typingBoostEnabled: [
+                        'Smooth typing',
+                        HAS_TEXTAREA_INPUT
+                            ? 'Batches input events to eliminate 5 FPS typing lag in long chats'
+                            : 'Rich-text editor on this site — input batching is not needed'
+                    ],
+                    spellcheckOffEnabled: [
+                        'Disable spellcheck',
+                        'Turns off browser spellchecking for lighter prompt typing'
+                    ],
+                    effectsOffEnabled: [
+                        'Remove background blur',
+                        'Disables heavy backdrop-filter blur on panels to reduce GPU load'
+                    ],
+                    noAnimEnabled: [
+                        'Disable animations',
+                        'Removes decorative transitions in messages without breaking collapse'
+                    ],
+                    lightStylesEnabled: [
+                        'Remove shadows',
+                        'Lightens message cards without breaking buttons or layout'
+                    ],
+                    compactCodeEnabled: [
+                        'Compact long code',
+                        'Limits tall code blocks to a compact scrollable container'
+                    ],
+                    lazyImagesEnabled: [
+                        'Lazy-load images',
+                        'Loads chat images only as they approach the viewport'
+                    ]
+                }
+            }
+        }
+    };
+
+    function detectSystemLanguage() {
+        try {
+            const list = Array.isArray(navigator.languages) && navigator.languages.length
+                ? navigator.languages
+                : [navigator.language || ''];
+            return list.some(lang => /^ru\b/i.test(String(lang))) ? 'ru' : 'en';
+        } catch {
+            return 'en';
+        }
+    }
+
+    function getLanguage() {
+        const saved = gmGet(LANGUAGE_KEY, null);
+        if (saved && LANGUAGES[saved]) return saved;
+        return detectSystemLanguage();
+    }
+
+    function tr(key) {
+        return LANGUAGES[getLanguage()].strings[key] ?? key;
+    }
+
+    function trSetting(key, part) {
+        const entry = LANGUAGES[getLanguage()].strings.settings[key];
+        return entry ? entry[part === 'title' ? 0 : 1] : key;
+    }
+    // #endregion
+
+    // #region SVG Icons
+    function createFlagSvg(code) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 18 12');
+        svg.setAttribute('width', '18');
+        svg.setAttribute('height', '12');
+        svg.classList.add('al-flag-svg');
+
+        const addRect = (x, y, w, h, fill) => {
+            const r = document.createElementNS(ns, 'rect');
+            r.setAttribute('x', String(x));
+            r.setAttribute('y', String(y));
+            r.setAttribute('width', String(w));
+            r.setAttribute('height', String(h));
+            r.setAttribute('fill', fill);
+            svg.appendChild(r);
+        };
+
+        if (code === 'ru') {
+            addRect(0, 0, 18, 4, '#ffffff');
+            addRect(0, 4, 18, 4, '#0039a6');
+            addRect(0, 8, 18, 4, '#d52b1e');
+        } else {
+            addRect(0, 0, 18, 12, '#ffffff');
+            for (const y of [0, 2.2, 4.4, 6.6, 8.8, 10.9]) {
+                addRect(0, y, 18, 1.1, '#b22234');
+            }
+            addRect(0, 0, 8.5, 6.6, '#3c3b6e');
+            for (let row = 0; row < 3; row++) {
+                for (let col = 0; col < 3; col++) {
+                    const sx = 1.4 + col * 2.5 + (row % 2 === 1 ? 1.2 : 0);
+                    const sy = 1.2 + row * 1.9;
+                    if (sx < 7.6) addRect(sx, sy, 0.85, 0.85, '#ffffff');
+                }
+            }
+        }
+
+        return svg;
+    }
+
+    function createLockSvg(locked) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 16 16');
+        svg.setAttribute('width', '12');
+        svg.setAttribute('height', '12');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '1.5');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+
+        const rect = document.createElementNS(ns, 'rect');
+        rect.setAttribute('x', '3');
+        rect.setAttribute('y', '7.5');
+        rect.setAttribute('width', '10');
+        rect.setAttribute('height', '6.5');
+        rect.setAttribute('rx', '1.5');
+
+        const shackle = document.createElementNS(ns, 'path');
+        shackle.setAttribute(
+            'd',
+            locked ? 'M5.2 7.5V5.2a2.8 2.8 0 0 1 5.6 0v2.3' : 'M5.2 7.5V5.2a2.8 2.8 0 0 1 5.3-1.2'
+        );
+
+        svg.append(rect, shackle);
+        return svg;
+    }
+
+    function createGithubSvg() {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 16 16');
+        svg.setAttribute('width', '14');
+        svg.setAttribute('height', '14');
+        svg.setAttribute('fill', 'currentColor');
+        svg.setAttribute('aria-hidden', 'true');
+
+        const path = document.createElementNS(ns, 'path');
+        path.setAttribute(
+            'd',
+            'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z'
+        );
+
+        svg.append(path);
+        return svg;
+    }
+    // #endregion
+
+    // #region State
+    function loadConfig() {
+        const result = { ...DEFAULTS };
+
+        for (const key of Object.keys(DEFAULTS)) {
+            const value = gmGet(settingStorageKey(key), DEFAULTS[key]);
+
+            if (typeof DEFAULTS[key] === 'boolean') {
+                if (typeof value === 'boolean') result[key] = value;
+            } else if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+                result[key] = Math.min(MAX_THRESHOLD, Math.floor(value));
+            }
+        }
+
+        return result;
+    }
+
+    function saveConfig(key) {
+        gmSet(settingStorageKey(key), state.config[key]);
+    }
+
+    const state = {
+        siteDisabled: Boolean(gmGet(DISABLED_KEY, false)),
+        config: loadConfig(),
+        locked: Boolean(gmGet(LOCKED_KEY, true)),
+        collapsed: Boolean(gmGet(COLLAPSED_KEY, false)),
+        active: false,
+        turns: [],
+        turnCount: 0,
+        lastPath: location.pathname,
+        threadMaxCount: 0,
+
+        observer: null,
+        scroller: null,
+        observed: new WeakSet(),
+        imgDone: new WeakSet(),
+
+        pendingInputTarget: null,
+        typingTimer: null,
+        bypassEvents: new WeakSet(),
+
+        menuOpen: false,
+        statusTimer: null,
+        scanTimer: null,
+        globalUIEventsBound: false,
+        suppressClick: false,
+
+        root: null,
+        trigger: null,
+        menu: null,
+        langMenu: null,
+        dot: null,
+        headDot: null,
+        triggerLabel: null,
+        collapseBtn: null,
+        lockBtn: null,
+        statTurns: null,
+        stepperValue: null,
+        stepperInput: null,
+        thresholdResetBtn: null,
+        switches: {}
+    };
+
+    function setSiteDisabled(disabled) {
+        gmSet(DISABLED_KEY, disabled);
+    }
+    // #endregion
+
+    // #region Styles
+    const turnSel = (prefix, suffix = '') =>
+        TURN_SELECTORS.map(s => `${prefix} ${s}${suffix}`).join(',\n');
+
+    const insideTurns = `:is(${TURN_SELECTORS.map(s => `${s}, ${s} *`).join(', ')})`;
+    const A = 'html.ai5-active';
+    const SAFE_ANIM_CHILDREN = ' :is(p, pre, code, table, span, a, img, svg, li, blockquote)';
+
+    const OPT_CSS = `
+        ${turnSel(`${A}.ai5-freeze.ai5-with-prerender`, '.ai5-far')},
+        ${turnSel(`${A}.ai5-freeze:not(.ai5-with-prerender)`)} {
+            content-visibility: auto;
+            contain-intrinsic-size: auto ${CONFIG.intrinsicHeight};
+        }
+
+        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, '.ai5-far pre')},
+        ${turnSel(`${A}.ai5-blocks.ai5-with-prerender`, '.ai5-far table')},
+        ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' pre')},
+        ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' table')} {
+            content-visibility: auto;
+            contain-intrinsic-size: auto ${CONFIG.blockIntrinsicHeight};
+        }
+
+        ${A}.ai5-effects-off *:not(${insideTurns}) {
+            -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+        }
+
+        ${turnSel(`${A}.ai5-no-anim`, SAFE_ANIM_CHILDREN)} {
+            animation-duration: 0.001ms !important;
+            animation-delay: 0s !important;
+            animation-iteration-count: 1 !important;
+            transition-duration: 0.001ms !important;
+            transition-delay: 0s !important;
+        }
+
+        html.ai5-active.ai5-no-anim {
+            scroll-behavior: auto !important;
+        }
+
+        ${turnSel(`${A}.ai5-light`)},
+        ${turnSel(`${A}.ai5-light`, ' *')} {
+            box-shadow: none !important;
+            text-shadow: none !important;
+        }
+
+        ${A}.ai5-compact-code pre {
+            max-height: 460px !important;
+            overflow: auto !important;
+        }
+    `;
+
+    const UI_CSS = `
+        #${UI_ID},
+        #${UI_ID} * {
+            box-sizing: border-box;
+            margin: 0;
+            font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        #${UI_ID} {
+            --al-bg: #121214;
+            --al-surface: #1a1a1e;
+            --al-surface-hover: #24242a;
+            --al-border: rgba(255, 255, 255, 0.07);
+            --al-border-strong: rgba(255, 255, 255, 0.14);
+            --al-text: #f4f4f5;
+            --al-muted: #8d8d96;
+            --al-accent: #8b9bff;
+            --al-accent-strong: #a3b0ff;
+            --al-ok: #4ade80;
+            --al-wait: #fbbf24;
+            --al-danger: #ff6b6b;
+            --al-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+            position: fixed;
+            right: ${DEFAULT_POS.r}px;
+            bottom: ${DEFAULT_POS.b}px;
+            z-index: 2147483647;
+            user-select: none;
+            color: var(--al-text);
+        }
+
+        #${UI_ID} .al-trigger {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            height: 34px;
+            padding: 0 14px 0 12px;
+            border-radius: 999px;
+            border: 1px solid var(--al-border-strong);
+            background: var(--al-bg);
+            color: var(--al-text);
+            font-size: 12.5px;
+            font-weight: 500;
+            letter-spacing: 0.005em;
+            cursor: pointer;
+            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+            transition: background 0.15s var(--al-ease), border-color 0.15s var(--al-ease),
+                        transform 0.12s var(--al-ease), opacity 0.15s ease;
+        }
+
+        #${UI_ID} .al-trigger.unlocked {
+            cursor: grab;
+            touch-action: none;
+            border-color: rgba(139, 155, 255, 0.5);
+            box-shadow: 0 0 0 2px rgba(139, 155, 255, 0.16), 0 6px 18px rgba(0, 0, 0, 0.4);
+        }
+
+        #${UI_ID} .al-trigger:hover {
+            background: var(--al-surface);
+            border-color: rgba(255, 255, 255, 0.2);
+        }
+
+        #${UI_ID} .al-trigger.unlocked:hover {
+            border-color: var(--al-accent);
+        }
+
+        #${UI_ID} .al-trigger:active {
+            transform: scale(0.97);
+        }
+
+        #${UI_ID}.dragging .al-trigger {
+            cursor: grabbing;
+            transition: none;
+            transform: scale(1.03);
+        }
+
+        #${UI_ID} .al-trigger.collapsed {
+            width: 28px;
+            height: 28px;
+            padding: 0;
+            gap: 0;
+            opacity: 0.55;
+        }
+
+        #${UI_ID} .al-trigger.collapsed:hover,
+        #${UI_ID}.menu-open .al-trigger.collapsed,
+        #${UI_ID}.dragging .al-trigger.collapsed {
+            opacity: 1;
+        }
+
+        #${UI_ID} .al-trigger.collapsed .al-label {
+            display: none;
+        }
+
+        #${UI_ID} .al-trigger:focus-visible,
+        #${UI_ID} .al-switch:focus-visible,
+        #${UI_ID} .al-btn:focus-visible,
+        #${UI_ID} .al-power-btn:focus-visible,
+        #${UI_ID} .al-gh-btn:focus-visible,
+        #${UI_ID} .al-lang-btn:focus-visible,
+        #${UI_ID} .al-step-btn:focus-visible,
+        #${UI_ID} .al-step-val-btn:focus-visible,
+        #${UI_ID} .al-link-reset:focus-visible,
+        #${UI_ID} .al-foot-btn:focus-visible {
+            outline: 2px solid var(--al-accent);
+            outline-offset: 2px;
+        }
+
+        #${UI_ID} .al-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            background: var(--al-muted);
+            transition: background 0.2s ease, box-shadow 0.2s ease;
+        }
+
+        #${UI_ID} .al-trigger.collapsed .al-dot {
+            width: 9px;
+            height: 9px;
+        }
+
+        #${UI_ID} .al-dot.on {
+            background: var(--al-ok);
+            box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.16);
+        }
+
+        #${UI_ID} .al-dot.wait {
+            background: var(--al-wait);
+            box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14);
+        }
+
+        #${UI_ID} .al-panel {
+            position: absolute;
+            right: 0;
+            bottom: 44px;
+            width: min(656px, calc(100vw - 16px));
+            display: flex;
+            flex-direction: column;
+            padding: 16px;
+            border-radius: 18px;
+            border: 1px solid var(--al-border-strong);
+            background: var(--al-bg);
+            box-shadow: 0 24px 56px rgba(0, 0, 0, 0.6);
+            transform-origin: bottom right;
+            opacity: 0;
+            visibility: hidden;
+            transform: translateY(6px) scale(0.97);
+            pointer-events: none;
+            transition:
+                opacity 0.16s var(--al-ease),
+                transform 0.16s var(--al-ease),
+                visibility 0s linear 0.16s;
+        }
+
+        #${UI_ID} .al-panel.disabled-mode {
+            width: min(360px, calc(100vw - 16px));
+        }
+
+        #${UI_ID} .al-panel.below {
+            bottom: auto;
+            top: 44px;
+            transform-origin: top right;
+            transform: translateY(-6px) scale(0.97);
+        }
+
+        #${UI_ID} .al-panel.open {
+            opacity: 1;
+            visibility: visible;
+            transform: translateY(0) scale(1);
+            pointer-events: auto;
+            transition:
+                opacity 0.16s var(--al-ease),
+                transform 0.16s var(--al-ease),
+                visibility 0s;
+        }
+
+        #${UI_ID} .al-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 12px;
+            flex-shrink: 0;
+        }
+
+        #${UI_ID} .al-head-left {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+        }
+
+        #${UI_ID} .al-title {
+            font-size: 14.5px;
+            font-weight: 650;
+            letter-spacing: -0.015em;
+            white-space: nowrap;
+        }
+
+        #${UI_ID} .al-build-badge {
+            padding: 2px 8px;
+            border-radius: 999px;
+            border: 1px solid var(--al-border);
+            background: rgba(255, 255, 255, 0.04);
+            color: var(--al-muted);
+            font-size: 10.5px;
+            font-weight: 550;
+            letter-spacing: 0.01em;
+            white-space: nowrap;
+        }
+
+        #${UI_ID} .al-head-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-shrink: 0;
+        }
+
+        #${UI_ID} .al-head-group {
+            display: inline-flex;
+            align-items: center;
+            gap: 2px;
+            padding: 2px;
+            border-radius: 9px;
+            border: 1px solid var(--al-border-strong);
+            background: var(--al-surface);
+        }
+
+        #${UI_ID} .al-gh-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 26px;
+            height: 24px;
+            border-radius: 6px;
+            border: 0;
+            background: transparent;
+            color: var(--al-muted);
+            text-decoration: none;
+            flex-shrink: 0;
+            transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease;
+        }
+
+        #${UI_ID} .al-gh-btn:hover {
+            background: var(--al-surface-hover);
+            color: var(--al-text);
+        }
+
+        #${UI_ID} .al-gh-btn:active {
+            transform: scale(0.94);
+        }
+
+        #${UI_ID} .al-lang {
+            position: relative;
+        }
+
+        #${UI_ID} .al-lang-btn {
+            width: 30px;
+            height: 24px;
+            padding: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 6px;
+            border: 0;
+            background: transparent;
+            cursor: pointer;
+            transition: background 0.14s ease, transform 0.1s ease;
+        }
+
+        #${UI_ID} .al-lang-btn:hover {
+            background: var(--al-surface-hover);
+        }
+
+        #${UI_ID} .al-lang-btn:active {
+            transform: scale(0.94);
+        }
+
+        #${UI_ID} .al-flag-svg {
+            display: block;
+            border-radius: 2px;
+            box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
+            flex-shrink: 0;
+        }
+
+        #${UI_ID} .al-lang-menu {
+            position: absolute;
+            top: calc(100% + 8px);
+            right: -2px;
+            min-width: 144px;
+            max-height: 200px;
+            overflow-y: auto;
+            overscroll-behavior: contain;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+            padding: 4px;
+            border-radius: 11px;
+            border: 1px solid var(--al-border-strong);
+            background: var(--al-bg);
+            box-shadow: 0 14px 34px rgba(0, 0, 0, 0.6);
+            z-index: 20;
+            transform-origin: top right;
+            opacity: 0;
+            visibility: hidden;
+            transform: translateY(-6px) scale(0.96);
+            pointer-events: none;
+            transition:
+                opacity 0.16s var(--al-ease),
+                transform 0.16s var(--al-ease),
+                visibility 0s linear 0.16s;
+        }
+
+        #${UI_ID} .al-lang-menu.open {
+            opacity: 1;
+            visibility: visible;
+            transform: translateY(0) scale(1);
+            pointer-events: auto;
+            transition:
+                opacity 0.16s var(--al-ease),
+                transform 0.16s var(--al-ease),
+                visibility 0s;
+        }
+
+        #${UI_ID} .al-lang-option {
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            width: 100%;
+            padding: 7px 10px;
+            border: 0;
+            border-radius: 7px;
+            background: transparent;
+            color: var(--al-text);
+            text-align: left;
+            font-size: 12px;
+            cursor: pointer;
+            transition: background 0.12s ease;
+        }
+
+        #${UI_ID} .al-lang-option:hover {
+            background: var(--al-surface-hover);
+        }
+
+        #${UI_ID} .al-lang-option.active {
+            background: rgba(139, 155, 255, 0.14);
+            color: var(--al-accent-strong);
+        }
+
+        #${UI_ID} .al-power-btn {
+            height: 30px;
+            padding: 0 11px;
+            border-radius: 9px;
+            border: 1px solid rgba(255, 107, 107, 0.25);
+            background: rgba(255, 107, 107, 0.08);
+            color: #fca5a5;
+            font-size: 11.5px;
+            font-weight: 550;
+            cursor: pointer;
+            transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+        }
+
+        #${UI_ID} .al-power-btn:hover {
+            background: rgba(255, 107, 107, 0.18);
+            border-color: rgba(255, 107, 107, 0.5);
+            color: var(--al-danger);
+        }
+
+        #${UI_ID} .al-power-btn:active {
+            transform: scale(0.96);
+        }
+
+        #${UI_ID} .al-top-row {
+            display: grid;
+            grid-template-columns: 1fr 2fr;
+            gap: 8px;
+            margin-bottom: 14px;
+            flex-shrink: 0;
+        }
+
+        #${UI_ID} .al-stat {
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            padding: 11px 14px;
+            border-radius: 13px;
+            background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+            border: 1px solid var(--al-border);
+            min-height: 60px;
+        }
+
+        #${UI_ID} .al-stat-value {
+            font-size: 18px;
+            font-weight: 650;
+            letter-spacing: -0.02em;
+            font-variant-numeric: tabular-nums;
+            line-height: 1.2;
+        }
+
+        #${UI_ID} .al-stat-label {
+            margin-top: 3px;
+            font-size: 11px;
+            color: var(--al-muted);
+        }
+
+        #${UI_ID} .al-threshold-card {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 14px;
+            padding: 11px 14px;
+            border-radius: 13px;
+            background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+            border: 1px solid var(--al-border);
+            min-height: 60px;
+        }
+
+        #${UI_ID} .al-threshold-info {
+            min-width: 0;
+        }
+
+        #${UI_ID} .al-threshold-title {
+            font-size: 12.5px;
+            font-weight: 600;
+            color: var(--al-text);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        #${UI_ID} .al-threshold-desc {
+            margin-top: 3px;
+            font-size: 11px;
+            color: var(--al-muted);
+            line-height: 1.3;
+        }
+
+        #${UI_ID} .al-link-reset {
+            border: 0;
+            background: transparent;
+            padding: 0;
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--al-accent);
+            cursor: pointer;
+            transition: color 0.12s ease;
+        }
+
+        #${UI_ID} .al-link-reset:hover {
+            color: var(--al-accent-strong);
+            text-decoration: underline;
+        }
+
+        #${UI_ID} .al-stepper-inline {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+
+        #${UI_ID} .al-step-btn {
+            width: 28px;
+            height: 28px;
+            padding: 0;
+            border-radius: 8px;
+            border: 1px solid var(--al-border-strong);
+            background: transparent;
+            color: var(--al-text);
+            font-size: 14px;
+            line-height: 1;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: background 0.12s ease;
+        }
+
+        #${UI_ID} .al-step-btn:hover {
+            background: var(--al-surface-hover);
+        }
+
+        #${UI_ID} .al-step-val-btn {
+            min-width: 68px;
+            height: 28px;
+            padding: 0 10px;
+            border-radius: 8px;
+            border: 1px solid var(--al-border-strong);
+            background: var(--al-bg);
+            color: var(--al-text);
+            text-align: center;
+            font-size: 12.5px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            cursor: text;
+            transition: background 0.15s ease, border-color 0.15s ease;
+        }
+
+        #${UI_ID} .al-step-val-btn:hover {
+            background: var(--al-surface-hover);
+            border-color: rgba(139, 155, 255, 0.55);
+        }
+
+        #${UI_ID} .al-step-input {
+            width: 68px;
+            height: 28px;
+            padding: 0 8px;
+            border-radius: 8px;
+            border: 1px solid rgba(139, 155, 255, 0.65);
+            background: var(--al-surface);
+            color: var(--al-text);
+            text-align: center;
+            font-size: 12.5px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            outline: none;
+            box-shadow: 0 0 0 3px rgba(139, 155, 255, 0.12);
+        }
+
+        #${UI_ID} .al-step-input::-webkit-inner-spin-button,
+        #${UI_ID} .al-step-input::-webkit-outer-spin-button {
+            -webkit-appearance: none;
+            margin: 0;
+        }
+
+        #${UI_ID} .al-note {
+            margin-bottom: 12px;
+            padding: 10px 12px;
+            border-radius: 12px;
+            background: var(--al-surface);
+            border: 1px solid var(--al-border);
+            font-size: 12px;
+            line-height: 1.45;
+            color: var(--al-muted);
+        }
+
+        #${UI_ID} .al-scroll {
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow-y: auto;
+            margin: 0 -6px;
+            padding: 0 6px;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+        }
+
+        #${UI_ID} .al-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 12px;
+            align-items: stretch;
+        }
+
+        #${UI_ID} .al-col {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+        }
+
+        #${UI_ID} .al-group-label {
+            margin: 0 4px 6px;
+            font-size: 10.5px;
+            font-weight: 600;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: var(--al-muted);
+        }
+
+        #${UI_ID} .al-list {
+            flex: 1 1 auto;
+            display: flex;
+            flex-direction: column;
+            border-radius: 14px;
+            background: var(--al-surface);
+            border: 1px solid var(--al-border);
+            overflow: hidden;
+        }
+
+        #${UI_ID} .al-row {
+            flex: 1 1 0;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 10px 12px;
+            cursor: pointer;
+            transition: background 0.15s ease;
+        }
+
+        #${UI_ID} .al-row + .al-row {
+            border-top: 1px solid var(--al-border);
+        }
+
+        #${UI_ID} .al-row:hover {
+            background: var(--al-surface-hover);
+        }
+
+        #${UI_ID} .al-row-title {
+            font-size: 12.5px;
+            font-weight: 550;
+            line-height: 1.3;
+        }
+
+        #${UI_ID} .al-row-desc {
+            margin-top: 3px;
+            font-size: 11px;
+            line-height: 1.35;
+            color: var(--al-muted);
+        }
+
+        #${UI_ID} .al-switch {
+            position: relative;
+            flex-shrink: 0;
+            width: 36px;
+            height: 20px;
+            padding: 0;
+            border: 0;
+            border-radius: 999px;
+            background: #34343a;
+            cursor: pointer;
+            transition: background 0.18s var(--al-ease);
+        }
+
+        #${UI_ID} .al-switch.on {
+            background: var(--al-accent);
+        }
+
+        #${UI_ID} .al-knob {
+            position: absolute;
+            top: 3px;
+            left: 3px;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: #b4b4bc;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+            transition: transform 0.2s var(--al-ease), background 0.18s ease;
+        }
+
+        #${UI_ID} .al-switch.on .al-knob {
+            transform: translateX(16px);
+            background: #ffffff;
+        }
+
+        #${UI_ID} .al-footer-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-top: 12px;
+            padding-top: 10px;
+            border-top: 1px solid var(--al-border);
+            flex-shrink: 0;
+        }
+
+        #${UI_ID} .al-footer-group {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+
+        #${UI_ID} .al-foot-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            height: 28px;
+            padding: 0 11px;
+            border-radius: 8px;
+            border: 1px solid var(--al-border-strong);
+            background: var(--al-surface);
+            color: var(--al-muted);
+            font-size: 11.5px;
+            font-weight: 500;
+            cursor: pointer;
+            transition:
+                background 0.2s var(--al-ease),
+                color 0.2s var(--al-ease),
+                border-color 0.2s var(--al-ease),
+                box-shadow 0.2s var(--al-ease),
+                transform 0.12s var(--al-ease);
+        }
+
+        #${UI_ID} .al-foot-btn:hover {
+            background: var(--al-surface-hover);
+            color: var(--al-text);
+        }
+
+        #${UI_ID} .al-foot-btn:active {
+            transform: scale(0.96);
+        }
+
+        #${UI_ID} .al-foot-btn.active,
+        #${UI_ID} .al-foot-btn.flashed,
+        #${UI_ID} .al-foot-btn.flashed:hover {
+            background: rgba(139, 155, 255, 0.18);
+            border-color: rgba(139, 155, 255, 0.55);
+            color: var(--al-accent-strong);
+            box-shadow: 0 0 0 2px rgba(139, 155, 255, 0.14);
+        }
+
+        #${UI_ID} .al-reset-glyph {
+            display: inline-block;
+            line-height: 1;
+            transition: transform 0.45s var(--al-ease);
+        }
+
+        #${UI_ID} .al-btn {
+            width: 100%;
+            height: 36px;
+            border-radius: 10px;
+            border: 1px solid var(--al-border-strong);
+            background: transparent;
+            color: var(--al-muted);
+            font-size: 12.5px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+        }
+
+        #${UI_ID} .al-btn.accent {
+            background: var(--al-accent);
+            border-color: var(--al-accent);
+            color: #0d0e1a;
+            font-weight: 600;
+        }
+
+        #${UI_ID} .al-btn.accent:hover {
+            background: var(--al-accent-strong);
+            border-color: var(--al-accent-strong);
+        }
+
+        @media (max-width: 700px) {
+            #${UI_ID} .al-panel {
+                width: min(348px, calc(100vw - 16px));
+            }
+            #${UI_ID} .al-head {
+                flex-wrap: wrap;
+                gap: 8px;
+            }
+            #${UI_ID} .al-top-row,
+            #${UI_ID} .al-grid {
+                grid-template-columns: 1fr;
+                gap: 10px;
+            }
+            #${UI_ID} .al-threshold-card {
+                flex-direction: column;
+                align-items: stretch;
+                gap: 8px;
+            }
+            #${UI_ID} .al-footer-bar {
+                justify-content: stretch;
+            }
+            #${UI_ID} .al-footer-group {
+                width: 100%;
+            }
+            #${UI_ID} .al-foot-btn {
+                flex: 1 1 auto;
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            #${UI_ID} *,
+            #${UI_ID} {
+                transition: none !important;
+            }
+        }
+    `;
+
+    function injectCSS(css) {
+        try {
+            if (typeof GM_addStyle === 'function') {
+                GM_addStyle(css);
+                return;
+            }
+        } catch {}
+
+        const style = document.createElement('style');
+        style.textContent = css;
+        (document.head || document.documentElement).appendChild(style);
+    }
+    // #endregion
+
+    // #region Typing Boost
+    const isTextarea = target => target instanceof HTMLTextAreaElement;
+    const typingEnabled = () => state.active && state.config.typingBoostEnabled;
+
+    function clearPendingInput() {
+        if (state.typingTimer) {
+            clearTimeout(state.typingTimer);
+            state.typingTimer = null;
+        }
+        state.pendingInputTarget = null;
+    }
+
+    function flushPendingInput() {
+        const target = state.pendingInputTarget;
+        clearPendingInput();
+
+        if (!target || !target.isConnected) return;
+
+        const ev = new InputEvent('input', {
+            bubbles: true,
+            inputType: 'insertText'
+        });
+        state.bypassEvents.add(ev);
+        target.dispatchEvent(ev);
+    }
+
+    function scheduleInputFlush(target) {
+        if (state.pendingInputTarget && state.pendingInputTarget !== target) {
+            flushPendingInput();
+        }
+
+        state.pendingInputTarget = target;
+
+        if (state.typingTimer) clearTimeout(state.typingTimer);
+        state.typingTimer = setTimeout(flushPendingInput, CONFIG.typingFlushMs);
+    }
+
+    function shouldBufferKey(event) {
+        if (event.ctrlKey || event.metaKey || event.altKey) return false;
+        if (PASSTHROUGH_KEYS.has(event.key)) return false;
+        return event.key.length === 1 || BUFFERED_KEYS.has(event.key);
+    }
+
+    function setupTypingBoost() {
+        document.addEventListener('keydown', (event) => {
+            if (!typingEnabled() ||
+                state.bypassEvents.has(event) ||
+                event.isComposing ||
+                !isTextarea(event.target) ||
+                MODIFIER_KEYS.has(event.key)) {
+                return;
+            }
+
+            if (shouldBufferKey(event)) {
+                event.stopImmediatePropagation();
+            } else {
+                flushPendingInput();
+            }
+        }, true);
+
+        document.addEventListener('input', (event) => {
+            if (!typingEnabled() ||
+                state.bypassEvents.has(event) ||
+                event.isComposing ||
+                !isTextarea(event.target)) {
+                return;
+            }
+
+            if (!BUFFERED_INPUT_TYPES.has(event.inputType)) {
+                clearPendingInput();
+                return;
+            }
+
+            event.stopImmediatePropagation();
+            scheduleInputFlush(event.target);
+        }, true);
+
+        document.addEventListener('pointerdown', (event) => {
+            if (state.pendingInputTarget && event.target !== state.pendingInputTarget) {
+                flushPendingInput();
+            }
+        }, true);
+
+        document.addEventListener('focusout', (event) => {
+            if (state.pendingInputTarget && event.target === state.pendingInputTarget) {
+                flushPendingInput();
+            }
+        }, true);
+
+        document.addEventListener('focusin', (event) => {
+            const target = event.target;
+            if (state.active &&
+                state.config.spellcheckOffEnabled &&
+                (isTextarea(target) || target?.isContentEditable) &&
+                target.getAttribute?.('spellcheck') !== 'false') {
+                target.setAttribute('spellcheck', 'false');
+            }
+        }, { passive: true });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') flushPendingInput();
+        });
+
+        window.addEventListener('pagehide', flushPendingInput);
+    }
+    // #endregion
+
+    // #region Prerender & Lazy Images
+    function findScroller(turns) {
+        if (SITE.scroller) {
+            let hinted = null;
+            for (const node of document.querySelectorAll(SITE.scroller)) {
+                if (node.clientHeight < 100) continue;
+                if (!hinted || node.scrollHeight > hinted.scrollHeight) hinted = node;
+            }
+            if (hinted) return hinted;
+        }
+
+        const last = turns[turns.length - 1];
+        let element = last?.parentElement;
+
+        while (element &&
+               element !== document.body &&
+               element !== document.documentElement) {
+            const overflowY = getComputedStyle(element).overflowY;
+            if (/(auto|scroll|overlay)/.test(overflowY) &&
+                element.clientHeight >= 200 &&
+                element.scrollHeight > element.clientHeight + 80) {
+                return element;
+            }
+            element = element.parentElement;
+        }
+
+        return null;
+    }
+
+    function clearFarClasses() {
+        for (const node of document.querySelectorAll('.ai5-far')) {
+            node.classList.remove('ai5-far');
+        }
+    }
+
+    function stopPrerender() {
+        if (state.observer) {
+            state.observer.disconnect();
+            state.observer = null;
+        }
+        state.scroller = null;
+        state.observed = new WeakSet();
+        clearFarClasses();
+    }
+
+    function syncPrerender(turns) {
+        const wanted = state.active &&
+            (state.config.freezeFarEnabled || state.config.blocksOptEnabled) &&
+            state.config.prerenderEnabled &&
+            turns.length > 0;
+
+        if (!wanted) {
+            if (state.observer) stopPrerender();
+            return;
+        }
+
+        const scroller = findScroller(turns);
+        const needRebuild = !state.observer ||
+            (scroller && scroller !== state.scroller) ||
+            (state.scroller && !state.scroller.isConnected);
+
+        if (needRebuild) {
+            if (state.observer) state.observer.disconnect();
+
+            state.scroller = scroller;
+            state.observed = new WeakSet();
+            state.observer = new IntersectionObserver((entries) => {
+                for (const entry of entries) {
+                    entry.target.classList.toggle('ai5-far', !entry.isIntersecting);
+                }
+            }, {
+                root: scroller,
+                rootMargin: `${CONFIG.prerenderMarginPx}px 0px`,
+                threshold: 0
+            });
+        }
+
+        for (const turn of turns) {
+            if (!state.observed.has(turn)) {
+                state.observed.add(turn);
+                state.observer.observe(turn);
+            }
+        }
+    }
+
+    function processImages(turns) {
+        const limit = turns.length - 2;
+
+        for (let i = 0; i < turns.length; i++) {
+            const turn = turns[i];
+            if (i < limit && state.imgDone.has(turn)) continue;
+
+            for (const img of turn.querySelectorAll('img')) {
+                if (img.loading !== 'lazy') img.loading = 'lazy';
+                if (img.decoding !== 'async') img.decoding = 'async';
+            }
+
+            if (i < limit) state.imgDone.add(turn);
+        }
+    }
+    // #endregion
+
+    // #region Settings & Cross-Tab Sync
+    function queryTurns() {
+        try {
+            return Array.from(document.querySelectorAll(TURN_SELECTOR_ALL));
+        } catch {
+            return [];
+        }
+    }
+
+    function applyClasses() {
+        const cl = document.documentElement.classList;
+        cl.toggle('ai5-active', state.active);
+        cl.toggle('ai5-with-prerender', state.config.prerenderEnabled);
+        cl.toggle('ai5-freeze', state.config.freezeFarEnabled);
+        cl.toggle('ai5-blocks', state.config.blocksOptEnabled);
+        cl.toggle('ai5-effects-off', state.config.effectsOffEnabled);
+        cl.toggle('ai5-no-anim', state.config.noAnimEnabled);
+        cl.toggle('ai5-light', state.config.lightStylesEnabled);
+        cl.toggle('ai5-compact-code', state.config.compactCodeEnabled);
+    }
+
+    function applySettings() {
+        applyClasses();
+
+        if (!typingEnabled()) flushPendingInput();
+
+        if (state.active && state.config.spellcheckOffEnabled) {
+            for (const el of document.querySelectorAll('textarea, [contenteditable="true"]')) {
+                el.setAttribute('spellcheck', 'false');
+            }
+        }
+
+        syncPrerender(state.turns);
+        if (state.active && state.config.lazyImagesEnabled) processImages(state.turns);
+
+        updateUI();
+    }
+
+    function setActive(next) {
+        if (next === state.active) return false;
+        state.active = next;
+        return true;
+    }
+
+    function scan() {
+        if (state.siteDisabled) return;
+
+        const turns = queryTurns();
+        state.turns = turns;
+
+        let count = turns.length;
+        try {
+            if (SITE.count) count = SITE.count();
+        } catch {}
+        state.turnCount = count;
+
+        const min = state.config.minTurns;
+        const changed = setActive(min === 0 || count >= min);
+
+        if (changed) {
+            applySettings();
+            return;
+        }
+
+        if (state.active) {
+            syncPrerender(turns);
+            if (state.config.lazyImagesEnabled) processImages(turns);
+        }
+
+        if (state.menuOpen) updateStatus();
+    }
+
+    function syncGlobalFromStorage() {
+        let changed = false;
+        for (const key of GLOBAL_SYNC_KEYS) {
+            const val = gmGet(settingStorageKey(key), DEFAULTS[key]);
+            if (typeof val === typeof DEFAULTS[key]) {
+                const normalized = key === 'minTurns' ? Math.min(MAX_THRESHOLD, Math.max(0, Math.floor(val))) : val;
+                if (normalized !== state.config[key]) {
+                    state.config[key] = normalized;
+                    changed = true;
+                }
+            }
+        }
+
+        const nextLocked = Boolean(gmGet(LOCKED_KEY, true));
+        if (nextLocked !== state.locked) {
+            state.locked = nextLocked;
+            changed = true;
+        }
+
+        const nextCollapsed = Boolean(gmGet(COLLAPSED_KEY, false));
+        if (nextCollapsed !== state.collapsed) {
+            state.collapsed = nextCollapsed;
+            changed = true;
+        }
+
+        if (changed) {
+            scan();
+            applySettings();
+        }
+    }
+
+    function setupCrossTabSync() {
+        if (typeof GM_addValueChangeListener !== 'function') return;
+
+        try {
+            for (const key of GLOBAL_SYNC_KEYS) {
+                GM_addValueChangeListener(settingStorageKey(key), (_name, _oldVal, newVal) => {
+                    if (typeof newVal !== typeof DEFAULTS[key]) return;
+                    const normalized = key === 'minTurns'
+                        ? Math.min(MAX_THRESHOLD, Math.max(0, Math.floor(newVal)))
+                        : newVal;
+                    if (normalized === state.config[key]) return;
+                    state.config[key] = normalized;
+                    scan();
+                    applySettings();
+                });
+            }
+
+            GM_addValueChangeListener(LOCKED_KEY, (_n, _o, newVal) => {
+                const next = Boolean(newVal);
+                if (next === state.locked) return;
+                state.locked = next;
+                updateUI();
+            });
+
+            GM_addValueChangeListener(COLLAPSED_KEY, (_n, _o, newVal) => {
+                const next = Boolean(newVal);
+                if (next === state.collapsed) return;
+                state.collapsed = next;
+                updateUI();
+                if (state.root) clampPosition(state.root);
+                if (state.menuOpen) placePanel();
+            });
+
+            GM_addValueChangeListener(POS_KEY, (_n, _o, newVal, remote) => {
+                if (!remote || !newVal || !state.root) return;
+                if (Number.isFinite(newVal.r) && Number.isFinite(newVal.b)) {
+                    setPosition(state.root, newVal.r, newVal.b);
+                    clampPosition(state.root);
+                    if (state.menuOpen) placePanel();
+                }
+            });
+
+            GM_addValueChangeListener(LANGUAGE_KEY, (_n, _o, _newVal, remote) => {
+                if (!remote) return;
+                rebuildUI();
+            });
+        } catch {}
+    }
+    // #endregion
+
+    // #region UI Rendering
+    const SITE_KEYS = [
+        'freezeFarEnabled',
+        'prerenderEnabled',
+        'blocksOptEnabled',
+        'typingBoostEnabled',
+        'spellcheckOffEnabled'
+    ];
+
+    const GLOBAL_KEYS = [
+        'effectsOffEnabled',
+        'noAnimEnabled',
+        'lightStylesEnabled',
+        'compactCodeEnabled',
+        'lazyImagesEnabled'
+    ];
+
+    const SETTING_KEYS = [...SITE_KEYS, ...GLOBAL_KEYS];
+
+    function updateSwitch(switchBtn, enabled) {
+        if (!switchBtn) return;
+        switchBtn.classList.toggle('on', enabled);
+        switchBtn.setAttribute('aria-checked', String(enabled));
+    }
+
+    function updateStatus() {
+        if (state.siteDisabled) return;
+
+        if (state.statTurns) {
+            state.statTurns.textContent = (!state.active && state.config.minTurns > 0)
+                ? `${state.turnCount} / ${state.config.minTurns}`
+                : String(state.turnCount);
+        }
+
+        if (state.stepperValue) {
+            state.stepperValue.textContent = state.config.minTurns === 0
+                ? tr('always')
+                : String(state.config.minTurns);
+        }
+
+        if (state.thresholdResetBtn) {
+            state.thresholdResetBtn.style.display = state.config.minTurns > 0 ? 'inline' : 'none';
+        }
+    }
+
+    function updateDot(dotEl) {
+        if (!dotEl) return;
+        dotEl.classList.remove('on', 'wait');
+        if (state.siteDisabled) return;
+
+        const anyEnabled = SETTING_KEYS.some(key => state.config[key]);
+        if (anyEnabled && state.active) dotEl.classList.add('on');
+        else if (anyEnabled) dotEl.classList.add('wait');
+    }
+
+    function renderLockButton() {
+        const btn = state.lockBtn;
+        if (!btn) return;
+        btn.textContent = '';
+        btn.append(createLockSvg(state.locked));
+
+        const label = document.createElement('span');
+        label.textContent = state.locked ? tr('unpinBtn') : tr('pinBtn');
+        btn.append(label);
+
+        btn.classList.toggle('active', !state.locked);
+        btn.title = state.locked ? tr('unpinTitle') : tr('pinTitle');
+    }
+
+    function updateUI() {
+        updateDot(state.dot);
+        updateDot(state.headDot);
+
+        if (state.triggerLabel) {
+            state.triggerLabel.textContent = state.siteDisabled ? tr('disabledTrigger') : 'AI OptiChat';
+        }
+
+        if (state.trigger) {
+            state.trigger.classList.toggle('collapsed', state.collapsed);
+            state.trigger.classList.toggle('unlocked', !state.locked);
+            state.trigger.title = state.locked ? tr('triggerLockedTitle') : tr('triggerUnlockedTitle');
+        }
+
+        if (state.collapseBtn) {
+            state.collapseBtn.classList.toggle('active', state.collapsed);
+        }
+
+        renderLockButton();
+
+        for (const key of SETTING_KEYS) {
+            updateSwitch(state.switches[key], state.config[key]);
+        }
+
+        updateStatus();
+    }
+
+    function placePanel() {
+        if (!state.root || !state.menu) return;
+
+        const rect = state.root.getBoundingClientRect();
+        const vw = document.documentElement.clientWidth;
+        const vh = document.documentElement.clientHeight;
+
+        const spaceAbove = rect.top;
+        const spaceBelow = vh - rect.bottom;
+        const below = spaceAbove < 360 && spaceBelow > spaceAbove;
+
+        state.menu.classList.toggle('below', below);
+        state.menu.style.maxHeight = `${Math.max(240, (below ? spaceBelow : spaceAbove) - 56)}px`;
+
+        const panelW = state.menu.offsetWidth || 656;
+        const targetLeft = clamp(rect.right - panelW, EDGE, vw - panelW - EDGE);
+        state.menu.style.left = `${Math.round(targetLeft - rect.left)}px`;
+        state.menu.style.right = 'auto';
+    }
+
+    function setMenuOpen(open) {
+        state.menuOpen = open;
+
+        if (open) placePanel();
+        if (state.menu) state.menu.classList.toggle('open', open);
+        if (state.root) state.root.classList.toggle('menu-open', open);
+        if (!open && state.langMenu) state.langMenu.classList.remove('open');
+
+        clearInterval(state.statusTimer);
+        state.statusTimer = null;
+
+        if (open && !state.siteDisabled) {
+            syncGlobalFromStorage();
+            scan();
+            updateStatus();
+            state.statusTimer = setInterval(() => {
+                syncGlobalFromStorage();
+                updateStatus();
+            }, CONFIG.statusRefreshMs);
+        }
+    }
+
+    function rebuildUI() {
+        clearInterval(state.statusTimer);
+        state.statusTimer = null;
+        state.root?.remove();
+        state.root = null;
+        createUI();
+        if (!state.siteDisabled && state.menuOpen) {
+            syncGlobalFromStorage();
+            scan();
+            updateStatus();
+            state.statusTimer = setInterval(() => {
+                syncGlobalFromStorage();
+                updateStatus();
+            }, CONFIG.statusRefreshMs);
+        }
+    }
+
+    function switchLanguage(code) {
+        gmSet(LANGUAGE_KEY, code);
+        rebuildUI();
+    }
+
+    function createGithubLink() {
+        const link = document.createElement('a');
+        link.className = 'al-gh-btn';
+        link.href = REPO_URL;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.title = tr('githubTitle');
+        link.setAttribute('aria-label', tr('githubTitle'));
+        link.appendChild(createGithubSvg());
+        link.addEventListener('click', (e) => {
+            e.stopPropagation();
+        });
+        return link;
+    }
+
+    function createLanguageSelector() {
+        const wrap = document.createElement('div');
+        wrap.className = 'al-lang';
+
+        const currentCode = getLanguage();
+        const current = LANGUAGES[currentCode];
+
+        const btn = document.createElement('button');
+        btn.className = 'al-lang-btn';
+        btn.type = 'button';
+        btn.appendChild(createFlagSvg(currentCode));
+        btn.title = `${tr('langTitle')}: ${current.name}`;
+        btn.setAttribute('aria-label', tr('langTitle'));
+
+        const menu = document.createElement('div');
+        menu.className = 'al-lang-menu';
+        state.langMenu = menu;
+
+        for (const [code, language] of Object.entries(LANGUAGES)) {
+            const option = document.createElement('button');
+            option.className = 'al-lang-option';
+            option.type = 'button';
+
+            const label = document.createElement('span');
+            label.textContent = language.name;
+
+            option.append(createFlagSvg(code), label);
+            option.classList.toggle('active', code === currentCode);
+            option.addEventListener('click', (e) => {
+                e.stopPropagation();
+                switchLanguage(code);
+            });
+            menu.append(option);
+        }
+
+        btn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (event.detail > 0) btn.blur();
+            menu.classList.toggle('open');
+        });
+
+        wrap.append(btn, menu);
+        return wrap;
+    }
+
+    function toggleCollapsed(event) {
+        if (event?.detail > 0) event.currentTarget.blur();
+        state.collapsed = !state.collapsed;
+        gmSet(COLLAPSED_KEY, state.collapsed);
+        updateUI();
+
+        if (state.root) clampPosition(state.root);
+        if (state.menuOpen) placePanel();
+    }
+
+    function toggleLocked(event) {
+        if (event?.detail > 0) event.currentTarget.blur();
+        state.locked = !state.locked;
+        gmSet(LOCKED_KEY, state.locked);
+        updateUI();
+    }
+
+    function createResetButton(text, title, action) {
+        const btn = document.createElement('button');
+        btn.className = 'al-foot-btn';
+        btn.type = 'button';
+        btn.title = title;
+
+        const glyph = document.createElement('span');
+        glyph.className = 'al-reset-glyph';
+        glyph.textContent = '↺';
+
+        const label = document.createElement('span');
+        label.textContent = text;
+
+        btn.append(glyph, label);
+
+        let spinDeg = 0;
+        btn.addEventListener('click', (e) => {
+            action(e);
+
+            spinDeg -= 360;
+            glyph.style.transform = `rotate(${spinDeg}deg)`;
+
+            btn.classList.add('flashed');
+            clearTimeout(btn._flashTimer);
+            btn._flashTimer = setTimeout(() => {
+                btn.classList.remove('flashed');
+            }, 900);
+        });
+
+        return btn;
+    }
+
+    function resetPosition(event) {
+        if (event?.detail > 0) event.currentTarget.blur();
+        gmSet(POS_KEY, DEFAULT_POS);
+        if (state.root) {
+            setPosition(state.root, DEFAULT_POS.r, DEFAULT_POS.b);
+            clampPosition(state.root);
+        }
+        if (state.menuOpen) placePanel();
+    }
+
+    function resetSiteDefaults(event) {
+        if (event?.detail > 0) event.currentTarget.blur();
+
+        for (const key of SITE_SCOPED_KEYS) {
+            state.config[key] = DEFAULTS[key];
+            saveConfig(key);
+        }
+
+        scan();
+        applySettings();
+    }
+
+    function setThresholdValue(val) {
+        const clamped = Math.min(MAX_THRESHOLD, Math.max(0, Math.floor(val)));
+        if (clamped === state.config.minTurns) return;
+        state.config.minTurns = clamped;
+        saveConfig('minTurns');
+        scan();
+        updateUI();
+    }
+
+    function createStat(label) {
+        const tile = document.createElement('div');
+        tile.className = 'al-stat';
+
+        const value = document.createElement('div');
+        value.className = 'al-stat-value';
+        value.textContent = '–';
+
+        const caption = document.createElement('div');
+        caption.className = 'al-stat-label';
+        caption.textContent = label;
+
+        tile.append(value, caption);
+        return { tile, value };
+    }
+
+    function createThresholdCard() {
+        const card = document.createElement('div');
+        card.className = 'al-threshold-card';
+
+        const info = document.createElement('div');
+        info.className = 'al-threshold-info';
+
+        const titleRow = document.createElement('div');
+        titleRow.className = 'al-threshold-title';
+
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = tr('thresholdTitle');
+
+        const resetBtn = document.createElement('button');
+        resetBtn.className = 'al-link-reset';
+        resetBtn.type = 'button';
+        resetBtn.textContent = tr('reset');
+        resetBtn.title = tr('thresholdResetTitle');
+        resetBtn.addEventListener('click', (e) => {
+            if (e.detail > 0) resetBtn.blur();
+            setThresholdValue(0);
+        });
+        state.thresholdResetBtn = resetBtn;
+
+        titleRow.append(titleSpan, resetBtn);
+
+        const desc = document.createElement('div');
+        desc.className = 'al-threshold-desc';
+        desc.textContent = tr('thresholdDesc');
+
+        info.append(titleRow, desc);
+
+        const stepper = document.createElement('div');
+        stepper.className = 'al-stepper-inline';
+
+        const makeStepBtn = (label, dir) => {
+            const btn = document.createElement('button');
+            btn.className = 'al-step-btn';
+            btn.type = 'button';
+            btn.textContent = label;
+            btn.setAttribute('aria-label', tr(dir < 0 ? 'decrease' : 'increase'));
+            btn.title = tr('stepHint');
+            btn.addEventListener('click', (event) => {
+                if (event.detail > 0) btn.blur();
+                const step = event.shiftKey ? 50 : 10;
+                setThresholdValue(state.config.minTurns + dir * step);
+            });
+            return btn;
+        };
+
+        const valBtn = document.createElement('button');
+        valBtn.className = 'al-step-val-btn';
+        valBtn.type = 'button';
+        valBtn.title = tr('thresholdInputTitle');
+        state.stepperValue = valBtn;
+
+        const input = document.createElement('input');
+        input.className = 'al-step-input';
+        input.type = 'number';
+        input.min = '0';
+        input.max = String(MAX_THRESHOLD);
+        input.style.display = 'none';
+        state.stepperInput = input;
+
+        const openEditor = () => {
+            valBtn.style.display = 'none';
+            input.style.display = 'block';
+            input.value = String(state.config.minTurns);
+            input.focus();
+            input.select();
+        };
+
+        const commitEditor = (save) => {
+            if (input.style.display === 'none') return;
+            if (save) {
+                const parsed = Number(input.value);
+                if (Number.isFinite(parsed)) setThresholdValue(parsed);
+            }
+            input.style.display = 'none';
+            valBtn.style.display = 'block';
+        };
+
+        valBtn.addEventListener('click', openEditor);
+        input.addEventListener('blur', () => commitEditor(true));
+        input.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') commitEditor(true);
+            else if (e.key === 'Escape') commitEditor(false);
+        });
+
+        stepper.append(
+            makeStepBtn('−', -1),
+            valBtn,
+            input,
+            makeStepBtn('+', 1)
+        );
+
+        card.append(info, stepper);
+        return card;
+    }
+
+    function createSettingRow(key) {
+        const row = document.createElement('div');
+        row.className = 'al-row';
+
+        const wrap = document.createElement('div');
+        const titleEl = document.createElement('div');
+        titleEl.className = 'al-row-title';
+        titleEl.textContent = trSetting(key, 'title');
+
+        const descEl = document.createElement('div');
+        descEl.className = 'al-row-desc';
+        descEl.textContent = trSetting(key, 'desc');
+
+        wrap.append(titleEl, descEl);
+
+        const switchBtn = document.createElement('button');
+        switchBtn.className = 'al-switch';
+        switchBtn.type = 'button';
+        switchBtn.setAttribute('role', 'switch');
+        switchBtn.setAttribute('aria-label', titleEl.textContent);
+
+        const knob = document.createElement('span');
+        knob.className = 'al-knob';
+        switchBtn.append(knob);
+
+        const toggle = () => {
+            state.config[key] = !state.config[key];
+            saveConfig(key);
+            applySettings();
+        };
+
+        row.addEventListener('click', (event) => {
+            if (event.target.closest('.al-switch')) return;
+            toggle();
+        });
+        switchBtn.addEventListener('click', toggle);
+
+        row.append(wrap, switchBtn);
+
+        state.switches[key] = switchBtn;
+        return row;
+    }
+
+    function buildColumn(labelText, keys) {
+        const col = document.createElement('div');
+        col.className = 'al-col';
+
+        const label = document.createElement('div');
+        label.className = 'al-group-label';
+        label.textContent = labelText;
+
+        const list = document.createElement('div');
+        list.className = 'al-list';
+        keys.forEach(key => list.append(createSettingRow(key)));
+
+        col.append(label, list);
+        return col;
+    }
+
+    function createWidgetControlsGroup(includeResetPos) {
+        const group = document.createElement('div');
+        group.className = 'al-footer-group';
+
+        const collapseBtn = document.createElement('button');
+        collapseBtn.className = 'al-foot-btn';
+        collapseBtn.type = 'button';
+        collapseBtn.textContent = tr('mini');
+        collapseBtn.title = tr('miniTitle');
+        collapseBtn.addEventListener('click', toggleCollapsed);
+        state.collapseBtn = collapseBtn;
+
+        const lockBtn = document.createElement('button');
+        lockBtn.className = 'al-foot-btn';
+        lockBtn.type = 'button';
+        lockBtn.addEventListener('click', toggleLocked);
+        state.lockBtn = lockBtn;
+
+        group.append(collapseBtn, lockBtn);
+
+        if (includeResetPos) {
+            const resetPosBtn = createResetButton(
+                tr('resetPosition'),
+                tr('resetPositionTitle'),
+                resetPosition
+            );
+            group.append(resetPosBtn);
+        }
+
+        return group;
+    }
+    // #endregion
+
+    // #region Drag & Positioning
+    const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
+
+    function setPosition(root, right, bottom) {
+        root.style.right = `${Math.round(right)}px`;
+        root.style.bottom = `${Math.round(bottom)}px`;
+    }
+
+    function loadPosition() {
+        const pos = gmGet(POS_KEY, null);
+        if (pos && Number.isFinite(pos.r) && Number.isFinite(pos.b)) return pos;
+        return { ...DEFAULT_POS };
+    }
+
+    function savePosition(root) {
+        const r = parseFloat(root.style.right);
+        const b = parseFloat(root.style.bottom);
+        if (Number.isFinite(r) && Number.isFinite(b)) gmSet(POS_KEY, { r, b });
+    }
+
+    function clampPosition(root) {
+        const rect = root.getBoundingClientRect();
+        const vw = document.documentElement.clientWidth;
+        const vh = document.documentElement.clientHeight;
+
+        const right = clamp(vw - rect.right, EDGE, vw - rect.width - EDGE);
+        const bottom = clamp(vh - rect.bottom, EDGE, vh - rect.height - EDGE);
+        setPosition(root, right, bottom);
+    }
+
+    function setupDrag(trigger, root) {
+        let drag = null;
+
+        trigger.addEventListener('pointerdown', (event) => {
+            if (state.locked || event.button !== 0) return;
+
+            drag = {
+                id: event.pointerId,
+                x: event.clientX,
+                y: event.clientY,
+                rect: root.getBoundingClientRect(),
+                moved: false
+            };
+
+            try { trigger.setPointerCapture(event.pointerId); } catch {}
+        });
+
+        trigger.addEventListener('pointermove', (event) => {
+            if (!drag || event.pointerId !== drag.id) return;
+
+            const dx = event.clientX - drag.x;
+            const dy = event.clientY - drag.y;
+
+            if (!drag.moved) {
+                if (Math.hypot(dx, dy) < 6) return;
+                drag.moved = true;
+                if (state.menuOpen) setMenuOpen(false);
+                root.classList.add('dragging');
+            }
+
+            const vw = document.documentElement.clientWidth;
+            const vh = document.documentElement.clientHeight;
+            const { width, height } = drag.rect;
+
+            const left = clamp(drag.rect.left + dx, EDGE, vw - width - EDGE);
+            const top = clamp(drag.rect.top + dy, EDGE, vh - height - EDGE);
+
+            setPosition(root, vw - (left + width), vh - (top + height));
+        });
+
+        const finish = (event) => {
+            if (!drag || event.pointerId !== drag.id) return;
+
+            const moved = drag.moved;
+            drag = null;
+
+            try { trigger.releasePointerCapture(event.pointerId); } catch {}
+            root.classList.remove('dragging');
+
+            if (moved) {
+                state.suppressClick = true;
+                setTimeout(() => { state.suppressClick = false; }, 0);
+                savePosition(root);
+            }
+        };
+
+        trigger.addEventListener('pointerup', finish);
+        trigger.addEventListener('pointercancel', finish);
+    }
+
+    function bindGlobalUIEvents() {
+        if (state.globalUIEventsBound) return;
+        state.globalUIEventsBound = true;
+
+        document.addEventListener('click', () => {
+            if (state.langMenu) state.langMenu.classList.remove('open');
+            if (state.menuOpen) setMenuOpen(false);
+        });
+
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && state.menuOpen) setMenuOpen(false);
+        });
+
+        window.addEventListener('resize', () => {
+            if (state.root) clampPosition(state.root);
+            if (state.menuOpen) placePanel();
+        }, { passive: true });
+    }
+    // #endregion
+
+    // #region Initialization
+    function createUI() {
+        if (document.getElementById(UI_ID)) return;
+
+        state.switches = {};
+        state.langMenu = null;
+        state.collapseBtn = null;
+        state.lockBtn = null;
+
+        const root = document.createElement('div');
+        root.id = UI_ID;
+
+        const pos = loadPosition();
+        setPosition(root, pos.r, pos.b);
+
+        const trigger = document.createElement('button');
+        trigger.className = 'al-trigger';
+        trigger.type = 'button';
+        trigger.setAttribute('aria-haspopup', 'dialog');
+
+        state.dot = document.createElement('span');
+        state.dot.className = 'al-dot';
+
+        state.triggerLabel = document.createElement('span');
+        state.triggerLabel.className = 'al-label';
+        state.triggerLabel.textContent = 'AI OptiChat';
+
+        trigger.append(state.dot, state.triggerLabel);
+
+        const panel = document.createElement('div');
+        panel.className = 'al-panel';
+        if (state.siteDisabled) panel.classList.add('disabled-mode');
+        panel.setAttribute('role', 'dialog');
+
+        const head = document.createElement('div');
+        head.className = 'al-head';
+
+        const headLeft = document.createElement('div');
+        headLeft.className = 'al-head-left';
+
+        state.headDot = document.createElement('span');
+        state.headDot.className = 'al-dot';
+
+        const title = document.createElement('span');
+        title.className = 'al-title';
+        title.textContent = tr('title');
+
+        const buildBadge = document.createElement('span');
+        buildBadge.className = 'al-build-badge';
+        buildBadge.textContent = tr('buildLabel');
+
+        headLeft.append(state.headDot, title, buildBadge);
+
+        const headActions = document.createElement('div');
+        headActions.className = 'al-head-actions';
+
+        const headGroup = document.createElement('div');
+        headGroup.className = 'al-head-group';
+        headGroup.append(createGithubLink(), createLanguageSelector());
+        headActions.append(headGroup);
+
+        if (!state.siteDisabled) {
+            const disableBtn = document.createElement('button');
+            disableBtn.className = 'al-power-btn';
+            disableBtn.type = 'button';
+            disableBtn.textContent = tr('disable');
+            disableBtn.title = tr('disableTitle');
+            disableBtn.addEventListener('click', () => {
+                setSiteDisabled(true);
+                location.reload();
+            });
+            headActions.append(disableBtn);
+        }
+
+        head.append(headLeft, headActions);
+        panel.append(head);
+
+        if (state.siteDisabled) {
+            const note = document.createElement('div');
+            note.className = 'al-note';
+            note.textContent = tr('disabledNote');
+
+            const enableBtn = document.createElement('button');
+            enableBtn.className = 'al-btn accent';
+            enableBtn.type = 'button';
+            enableBtn.textContent = tr('enableReload');
+            enableBtn.addEventListener('click', () => {
+                setSiteDisabled(false);
+                location.reload();
+            });
+
+            const footerBar = document.createElement('div');
+            footerBar.className = 'al-footer-bar';
+            footerBar.append(createWidgetControlsGroup(false));
+
+            panel.append(note, enableBtn, footerBar);
+        } else {
+            const topRow = document.createElement('div');
+            topRow.className = 'al-top-row';
+
+            const turns = createStat(tr('messages'));
+            const thresholdCard = createThresholdCard();
+
+            state.statTurns = turns.value;
+            topRow.append(turns.tile, thresholdCard);
+
+            const scroll = document.createElement('div');
+            scroll.className = 'al-scroll';
+
+            const grid = document.createElement('div');
+            grid.className = 'al-grid';
+            grid.append(
+                buildColumn(`${tr('siteSettings')} · ${location.hostname}`, SITE_KEYS),
+                buildColumn(tr('globalSettings'), GLOBAL_KEYS)
+            );
+
+            scroll.append(grid);
+
+            const footerBar = document.createElement('div');
+            footerBar.className = 'al-footer-bar';
+
+            const resetSiteBtn = createResetButton(
+                tr('resetSettings'),
+                `${tr('resetSettingsTitle')} · ${location.hostname}`,
+                resetSiteDefaults
+            );
+
+            footerBar.append(createWidgetControlsGroup(true), resetSiteBtn);
+            panel.append(topRow, scroll, footerBar);
+        }
+
+        root.append(trigger, panel);
+        state.root = root;
+        state.trigger = trigger;
+        state.menu = panel;
+
+        trigger.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (state.suppressClick) return;
+            setMenuOpen(!state.menuOpen);
+        });
+
+        panel.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (state.langMenu) state.langMenu.classList.remove('open');
+        });
+
+        setupDrag(trigger, root);
+        bindGlobalUIEvents();
+
+        (document.body || document.documentElement).appendChild(root);
+        clampPosition(root);
+
+        if (state.menuOpen) {
+            placePanel();
+            panel.classList.add('open');
+            root.classList.add('menu-open');
+        }
+
+        updateUI();
+    }
+
+    function watchUIPresence() {
+        const observer = new MutationObserver(() => {
+            if (!document.getElementById(UI_ID)) {
+                createUI();
+                if (!state.siteDisabled) applySettings();
+            }
+        });
+
+        observer.observe(document.body || document.documentElement, { childList: true });
+    }
+
+    function registerTampermonkeyCommand() {
+        try {
+            if (typeof GM_registerMenuCommand !== 'function') return;
+            const text = state.siteDisabled ? tr('tmEnable') : tr('tmDisable');
+
+            GM_registerMenuCommand(text, () => {
+                setSiteDisabled(!state.siteDisabled);
+                location.reload();
+            });
+        } catch {}
+    }
+
+    function init() {
+        registerTampermonkeyCommand();
+        setupCrossTabSync();
+
+        if (state.siteDisabled) {
+            injectCSS(UI_CSS);
+            createUI();
+            watchUIPresence();
+            console.log(`[AI OptiChat Build ${BUILD_VERSION}] Disabled on ${location.hostname}`);
+            return;
+        }
+
+        injectCSS(OPT_CSS + UI_CSS);
+        createUI();
+        setupTypingBoost();
+        scan();
+        applySettings();
+        watchUIPresence();
+
+        state.scanTimer = setInterval(() => {
+            if (document.visibilityState === 'visible') scan();
+        }, CONFIG.scanMs);
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                syncGlobalFromStorage();
+                scan();
+            }
+        });
+
+        window.addEventListener('focus', () => {
+            syncGlobalFromStorage();
+            scan();
+        });
+
+        console.log(`[AI OptiChat Build ${BUILD_VERSION}] Initialized on ${location.hostname}`);
+    }
+
+    init();
+    // #endregion
+})();
