@@ -187,8 +187,7 @@
         {
             match: /(^|\.)kimi\.(com|ai)$/,
             turns: ['.chat-content-item'],
-            scroller: '.chat-detail-main',
-            defaults: { freezeFarEnabled: false, prerenderEnabled: false }
+            scroller: '.chat-detail-main'
         },
         {
             match: /(^|\.)grok\.com$/,
@@ -713,15 +712,34 @@
         gmSet(DISABLED_KEY, disabled);
     }
 
-    function parseRgbColor(color) {
-        const m = /rgba?\(\s*(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d+(?:\.\d+)?))?\s*\)/i.exec(color || '');
-        if (!m) return null;
-        return {
-            r: Number(m[1]),
-            g: Number(m[2]),
-            b: Number(m[3]),
-            a: m[4] !== undefined ? Number(m[4]) : 1
-        };
+    function parseColor(color) {
+        const str = (color || '').trim();
+        if (!str) return null;
+
+        const rgb = /rgba?\(\s*(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d+(?:\.\d+)?))?\s*\)/i.exec(str);
+        if (rgb) {
+            return {
+                r: Number(rgb[1]),
+                g: Number(rgb[2]),
+                b: Number(rgb[3]),
+                a: rgb[4] !== undefined ? Number(rgb[4]) : 1
+            };
+        }
+
+        const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(str);
+        if (hex) {
+            const h = hex[1].length === 3
+                ? hex[1].split('').map(c => c + c).join('')
+                : hex[1];
+            return {
+                r: parseInt(h.slice(0, 2), 16),
+                g: parseInt(h.slice(2, 4), 16),
+                b: parseInt(h.slice(4, 6), 16),
+                a: 1
+            };
+        }
+
+        return null;
     }
 
     function readExplicitTheme(el) {
@@ -743,39 +761,62 @@
         return null;
     }
 
+    function firstOpaqueBg(startEl) {
+        let el = startEl;
+        while (el && el.nodeType === 1) {
+            if (el !== state.root && !state.root?.contains(el)) {
+                const bg = parseColor(getComputedStyle(el).backgroundColor);
+                if (bg && bg.a >= 0.5) return bg;
+            }
+            el = el.parentElement;
+        }
+        return null;
+    }
+
     function detectPageIsLight() {
         try {
             const html = document.documentElement;
             const body = document.body;
-            const appRoot = document.querySelector('ms-app, app-root, main, #root, #app, .theme-wrapper, .ant-layout');
+            const appRoot = document.querySelector(
+                'ms-app, chat-app, mat-sidenav-container, bard-sidenav-container, app-root, main, #root, #app, .theme-wrapper, .ant-layout'
+            );
+            const scroller = SITE.scroller ? document.querySelector(SITE.scroller) : null;
 
-            // 1. Explicit theme classes and attributes on root elements
-            for (const el of [html, body, appRoot, body?.firstElementChild]) {
+            // 1. Explicit theme classes/attributes (body first, as Material sites override html on body)
+            for (const el of [body, appRoot, body?.firstElementChild, html]) {
                 const explicit = readExplicitTheme(el);
                 if (explicit !== null) return explicit;
             }
 
-            // 2. CSS color-scheme property
-            const cs = getComputedStyle(html).colorScheme || (body ? getComputedStyle(body).colorScheme : '') || '';
-            if (/\bdark\b/i.test(cs) && !/\blight\b/i.test(cs)) return false;
-            if (/\blight\b/i.test(cs) && !/\bdark\b/i.test(cs)) return true;
-
-            // 3. Computed background color luminance
-            for (const el of [body, html, appRoot]) {
-                if (!el) continue;
-                const bg = parseRgbColor(getComputedStyle(el).backgroundColor);
-                if (bg && bg.a > 0.1) {
+            // 2. Real painted background walking inside-out (scroller -> app containers -> body -> html)
+            for (const anchor of [scroller, appRoot, body, html]) {
+                if (!anchor) continue;
+                const bg = firstOpaqueBg(anchor);
+                if (bg) {
                     const lum = (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) / 255;
                     return lum > 0.55;
                 }
             }
 
-            // 4. Text luminance fallback when backgrounds are transparent
-            const fg = parseRgbColor(getComputedStyle(body || html).color);
-            if (fg && fg.a > 0.1) {
-                const fgLum = (0.299 * fg.r + 0.587 * fg.g + 0.114 * fg.b) / 255;
-                if (fgLum < 0.45) return true;
-                if (fgLum > 0.55) return false;
+            // 3. Unambiguous CSS color-scheme (body first, ignore dual "dark light")
+            for (const el of [body, appRoot, html]) {
+                if (!el) continue;
+                const cs = getComputedStyle(el).colorScheme || '';
+                const hasDark = /\bdark\b/i.test(cs);
+                const hasLight = /\blight\b/i.test(cs);
+                if (hasDark && !hasLight) return false;
+                if (hasLight && !hasDark) return true;
+            }
+
+            // 4. Text luminance fallback
+            for (const el of [scroller, appRoot, body, html]) {
+                if (!el) continue;
+                const fg = parseColor(getComputedStyle(el).color);
+                if (fg && fg.a > 0.1) {
+                    const fgLum = (0.299 * fg.r + 0.587 * fg.g + 0.114 * fg.b) / 255;
+                    if (fgLum < 0.45) return true;
+                    if (fgLum > 0.55) return false;
+                }
             }
 
             // 5. OS preference fallback
@@ -810,15 +851,18 @@
     function observeThemeTargets() {
         if (!state.themeObserver) return;
         const attrs = ['class', 'style', ...THEME_ATTRS];
+        const dynamicTargets = document.querySelectorAll(
+            'ms-app, chat-app, mat-sidenav-container, bard-sidenav-container, app-root, main, #root, #app, .theme-wrapper, .ant-layout, [data-theme], [data-color-mode], .chat-history, infinite-scroller, ms-autoscroll-container'
+        );
         const targets = [
             document.documentElement,
             document.body,
             document.body?.firstElementChild,
-            document.querySelector('ms-app, app-root, main, #root, #app, .theme-wrapper, .ant-layout')
+            ...dynamicTargets
         ];
 
         for (const el of targets) {
-            if (!el || el === state.root || state.themeObservedTargets.has(el)) continue;
+            if (!el || el === state.root || state.root?.contains(el) || state.themeObservedTargets.has(el)) continue;
             state.themeObservedTargets.add(el);
             state.themeObserver.observe(el, { attributes: true, attributeFilter: attrs });
         }
@@ -863,6 +907,14 @@
 
         ${turnSel(`${A}.ai5-contain`)} {
             contain: layout style;
+        }
+
+        ${turnSel(`${A}.ai5-freeze`, ':focus-within')},
+        ${turnSel(`${A}.ai5-contain`, ':focus-within')},
+        ${turnSel(`${A}.ai5-blocks`, ' pre:focus-within')},
+        ${turnSel(`${A}.ai5-blocks`, ' table:focus-within')} {
+            content-visibility: visible !important;
+            contain: none !important;
         }
 
         ${A}.ai5-effects-off *:not(${insideTurns}) {
@@ -3245,6 +3297,11 @@
                 scan();
             }, { once: true });
         }
+
+        window.addEventListener('load', () => {
+            observeThemeTargets();
+            scheduleThemeCheck(true);
+        }, { once: true });
 
         state.scanTimer = setInterval(() => {
             if (document.visibilityState === 'visible') scan();
