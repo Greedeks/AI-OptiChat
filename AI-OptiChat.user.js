@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/Greedeks/AI-OptiChat/issues
 // @downloadURL  https://github.com/Greedeks/AI-OptiChat/releases/latest/download/AI-OptiChat.user.js
 // @updateURL    https://github.com/Greedeks/AI-OptiChat/releases/latest/download/AI-OptiChat.user.js
-// @version      1.1
+// @version      1.2
 // @description  Optimization & anti-lag for long AI chats (skip off-screen messages, input batching, light styles)
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%23121214'/><circle cx='32' cy='32' r='13' fill='%238b9bff'/></svg>
 // @author       Greedeks
@@ -30,14 +30,14 @@
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_registerMenuCommand
-// @run-at       document-body
+// @run-at       document-start
 // ==/UserScript==
 
 (() => {
     'use strict';
 
     // #region Configuration & Site Profiles
-    const BUILD_VERSION = '1.1';
+    const BUILD_VERSION = '1.2';
     const REPO_URL = 'https://github.com/Greedeks/AI-OptiChat';
     const STORAGE_PREFIX = 'aiOptiChat_';
     const UI_ID = 'ai-optichat';
@@ -63,6 +63,7 @@
         'noAnimEnabled',
         'lightStylesEnabled',
         'compactCodeEnabled',
+        'collapseThinkingEnabled',
         'lazyImagesEnabled'
     ];
 
@@ -94,12 +95,14 @@
         noAnimEnabled: true,
         lightStylesEnabled: true,
         compactCodeEnabled: false,
+        collapseThinkingEnabled: true,
         lazyImagesEnabled: true
     };
 
     const CONFIG = {
         intrinsicHeight: '600px',
         blockIntrinsicHeight: '240px',
+        thinkingIntrinsicHeight: '48px',
         prerenderMarginPx: 800,
         scanMs: 5000,
         scanThrottleMs: 80,
@@ -319,7 +322,7 @@
                     ],
                     noAnimEnabled: [
                         'Отключить лишние анимации',
-                        'Убирает декоративные эффекты в сообщениях без поломки сворачивания'
+                        'Убирает анимации и декоративные canvas-аватары без поломки сворачивания'
                     ],
                     lightStylesEnabled: [
                         'Убрать тени сообщений',
@@ -328,6 +331,10 @@
                     compactCodeEnabled: [
                         'Сворачивать длинный код',
                         'Ограничивает высоту длинных вставок кода полосой прокрутки'
+                    ],
+                    collapseThinkingEnabled: [
+                        'Сворачивать старые Thinking',
+                        'Сворачивает и облегчает блоки рассуждений в старых сообщениях'
                     ],
                     lazyImagesEnabled: [
                         'Ленивая загрузка картинок',
@@ -414,7 +421,7 @@
                     ],
                     noAnimEnabled: [
                         'Disable animations',
-                        'Removes decorative transitions in messages without breaking collapse'
+                        'Removes decorative transitions and heavy avatar canvases without breaking collapse'
                     ],
                     lightStylesEnabled: [
                         'Remove shadows',
@@ -423,6 +430,10 @@
                     compactCodeEnabled: [
                         'Compact long code',
                         'Limits tall code blocks to a compact scrollable container'
+                    ],
+                    collapseThinkingEnabled: [
+                        'Collapse old Thinking',
+                        'Collapses and defers reasoning blocks inside older messages'
                     ],
                     lazyImagesEnabled: [
                         'Lazy-load images',
@@ -678,6 +689,7 @@
         scroller: null,
         observed: new Set(),
         imgDone: new WeakSet(),
+        thinkingDone: new WeakSet(),
         scanQueued: false,
         lastScanAt: 0,
 
@@ -830,7 +842,7 @@
         }
     }
 
- function detectPageIsLightCached(force = false) {
+    function detectPageIsLightCached(force = false) {
         const h = document.documentElement;
         const b = document.body;
         const sig = `${h.className}|${b?.className || ''}|${h.getAttribute('data-theme') || ''}|${b?.getAttribute('data-theme') || ''}|${h.getAttribute('data-color-mode') || ''}`;
@@ -913,7 +925,8 @@
 
     const insideTurns = `:is(${TURN_SELECTORS.map(s => `${s}, ${s} *`).join(', ')})`;
     const A = 'html.ai5-active';
-    const SAFE_ANIM_CHILDREN = ' :is(p, pre, code, table, span, a, img, svg, li, blockquote)';
+    const SAFE_ANIM_CHILDREN = ' :is(p, pre, code, table, span, a, img, svg, canvas, li, blockquote)';
+    const THINKING_SELECTOR = ':is(ms-thought-chunk, model-thoughts, .ds-think-content, [data-testid="conversation-trace"], .toolcall-flow)';
 
     const OPT_CSS = `
         ${turnSel(`${A}.ai5-freeze.ai5-with-prerender`, ':not(.ai5-near):not(:focus-within)')},
@@ -928,6 +941,11 @@
         ${turnSel(`${A}.ai5-blocks:not(.ai5-with-prerender)`, ' table:not(:focus-within)')} {
             content-visibility: auto;
             contain-intrinsic-size: auto ${CONFIG.blockIntrinsicHeight};
+        }
+
+        ${turnSel(`${A}.ai5-collapse-thinking`, `.ai5-old-turn ${THINKING_SELECTOR}:not(:focus-within)`)} {
+            content-visibility: auto;
+            contain-intrinsic-size: auto ${CONFIG.thinkingIntrinsicHeight};
         }
 
         ${turnSel(`${A}.ai5-contain`)} {
@@ -953,6 +971,10 @@
             animation-iteration-count: 1 !important;
             transition-duration: 0.001ms !important;
             transition-delay: 0s !important;
+        }
+
+        ${turnSel(`${A}.ai5-no-anim`, ' :is(canvas.avatar-rive-canvas, .avatar-rive canvas, .segment-avatar canvas)')} {
+            display: none !important;
         }
 
         html.ai5-active.ai5-no-anim {
@@ -2003,7 +2025,7 @@
     }
     // #endregion
 
-    // #region Prerender & Lazy Images
+    // #region Prerender, Lazy Images & Old Thinking
     function findScroller(turns) {
         if (SITE.scroller) {
             let hinted = null;
@@ -2035,6 +2057,12 @@
     function clearNearClasses() {
         for (const node of document.querySelectorAll('.ai5-near')) {
             node.classList.remove('ai5-near');
+        }
+    }
+
+    function clearOldTurnClasses() {
+        for (const node of document.querySelectorAll('.ai5-old-turn')) {
+            node.classList.remove('ai5-old-turn');
         }
     }
 
@@ -2110,6 +2138,37 @@
             if (i < limit) state.imgDone.add(turn);
         }
     }
+
+    function processOldThinking(turns) {
+        if (!state.active || !state.config.collapseThinkingEnabled) {
+            clearOldTurnClasses();
+            return;
+        }
+
+        const limit = turns.length - 2;
+        for (let i = 0; i < turns.length; i++) {
+            const turn = turns[i];
+            const isOld = i < limit;
+            turn.classList.toggle('ai5-old-turn', isOld);
+            if (!isOld || state.thinkingDone.has(turn)) continue;
+
+            state.thinkingDone.add(turn);
+
+            for (const details of turn.querySelectorAll('details[open]')) {
+                details.open = false;
+            }
+
+            const toggles = turn.querySelectorAll(
+                'ms-thought-chunk button[aria-expanded="true"], model-thoughts button[aria-expanded="true"], [data-testid="conversation-trace"] button[aria-expanded="true"]'
+            );
+            for (const btn of toggles) {
+                if (!state.thinkingDone.has(btn)) {
+                    state.thinkingDone.add(btn);
+                    btn.click();
+                }
+            }
+        }
+    }
     // #endregion
 
     // #region Settings & Cross-Tab Sync
@@ -2132,6 +2191,7 @@
         cl.toggle('ai5-no-anim', state.config.noAnimEnabled);
         cl.toggle('ai5-light', state.config.lightStylesEnabled);
         cl.toggle('ai5-compact-code', state.config.compactCodeEnabled);
+        cl.toggle('ai5-collapse-thinking', state.config.collapseThinkingEnabled);
     }
 
     function applySettings() {
@@ -2139,14 +2199,17 @@
 
         if (!typingEnabled()) flushPendingInput();
 
-        if (state.active && state.config.spellcheckOffEnabled) {
-            for (const el of document.querySelectorAll('textarea, [contenteditable="true"]')) {
-                el.setAttribute('spellcheck', 'false');
+        if (document.body) {
+            if (state.active && state.config.spellcheckOffEnabled) {
+                for (const el of document.querySelectorAll('textarea, [contenteditable="true"]')) {
+                    el.setAttribute('spellcheck', 'false');
+                }
             }
-        }
 
-        syncPrerender(state.turns);
-        if (state.active && state.config.lazyImagesEnabled) processImages(state.turns);
+            syncPrerender(state.turns);
+            if (state.active && state.config.lazyImagesEnabled) processImages(state.turns);
+            processOldThinking(state.turns);
+        }
 
         updateUI();
     }
@@ -2158,6 +2221,8 @@
     }
 
     function scan() {
+        if (!document.body) return;
+
         observeThemeTargets();
         if (state.themeMode === 'auto') applyTheme();
 
@@ -2185,13 +2250,14 @@
         if (state.active) {
             syncPrerender(turns);
             if (state.config.lazyImagesEnabled) processImages(turns);
+            processOldThinking(turns);
         }
 
         if (state.menuOpen) updateStatus();
     }
 
     function scheduleScan() {
-        if (state.siteDisabled || state.scanQueued) return;
+        if (state.siteDisabled || state.scanQueued || !document.body) return;
         state.scanQueued = true;
 
         const run = () => {
@@ -2255,7 +2321,7 @@
         const nextTheme = loadThemeMode();
         if (nextTheme !== state.themeMode) {
             state.themeMode = nextTheme;
-            applyTheme();
+            applyTheme(true);
             renderThemeButton();
         }
 
@@ -2297,7 +2363,7 @@
             GM_addValueChangeListener(THEME_KEY, (_n, _o, newVal) => {
                 if (!THEME_MODES.includes(newVal) || newVal === state.themeMode) return;
                 state.themeMode = newVal;
-                applyTheme();
+                applyTheme(true);
                 renderThemeButton();
             });
 
@@ -2349,6 +2415,7 @@
         'noAnimEnabled',
         'lightStylesEnabled',
         'compactCodeEnabled',
+        'collapseThinkingEnabled',
         'lazyImagesEnabled'
     ];
 
@@ -2442,6 +2509,8 @@
     }
 
     function updateUI() {
+        if (!state.root) return;
+
         applyTheme();
         renderThemeButton();
         updateDot(state.dot);
@@ -3112,7 +3181,7 @@
 
     // #region Initialization
     function createUI() {
-        if (document.getElementById(UI_ID)) return;
+        if (!document.body || document.getElementById(UI_ID)) return;
 
         state.switches = {};
         state.langMenu = null;
@@ -3265,7 +3334,7 @@
         setupDrag(trigger, root);
         bindGlobalUIEvents();
 
-        (document.body || document.documentElement).appendChild(root);
+        document.body.appendChild(root);
         clampPosition(root);
 
         if (state.menuOpen) {
@@ -3279,7 +3348,7 @@
 
     function watchUIPresence() {
         const observer = new MutationObserver(() => {
-            if (!document.getElementById(UI_ID)) {
+            if (document.body && !document.getElementById(UI_ID)) {
                 createUI();
                 if (!state.siteDisabled) applySettings();
             }
@@ -3300,60 +3369,95 @@
         } catch {}
     }
 
-    function init() {
-        registerTampermonkeyCommand();
-        setupCrossTabSync();
-        setupThemeWatcher();
-
-        if (state.siteDisabled) {
-            injectCSS(UI_CSS);
-            createUI();
-            watchUIPresence();
-            console.log(`[AI OptiChat Build ${BUILD_VERSION}] Disabled on ${location.hostname}`);
+    function onBodyReady(fn) {
+        if (document.body) {
+            fn();
             return;
         }
 
-        injectCSS(OPT_CSS + UI_CSS);
-        createUI();
-        setupTypingBoost();
-        scan();
-        applySettings();
-        watchUIPresence();
-        setupTurnObserver();
+        let done = false;
+        let obs = null;
+        const finish = () => {
+            if (done || !document.body) return;
+            done = true;
+            obs?.disconnect();
+            fn();
+        };
 
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', () => {
-                if (state.root) clampPosition(state.root);
-                observeThemeTargets();
-                scheduleThemeCheck(true);
-                scan();
-            }, { once: true });
+        obs = new MutationObserver(finish);
+        obs.observe(document.documentElement, { childList: true });
+        document.addEventListener('DOMContentLoaded', finish, { once: true });
+    }
+
+    function init() {
+        registerTampermonkeyCommand();
+        setupCrossTabSync();
+
+        if (state.siteDisabled) {
+            onBodyReady(() => {
+                injectCSS(UI_CSS);
+                setupThemeWatcher();
+                createUI();
+                watchUIPresence();
+                console.log(`[AI OptiChat Build ${BUILD_VERSION}] Disabled on ${location.hostname}`);
+            });
+            return;
         }
 
-        window.addEventListener('load', () => {
-            observeThemeTargets();
-            scheduleThemeCheck(true);
-        }, { once: true });
+        // Phase 1 (document-start): inject lightweight optimization styles and typing buffer immediately
+        injectCSS(OPT_CSS);
+        if (state.config.minTurns === 0) {
+            state.active = true;
+            applyClasses();
+        }
+        setupTypingBoost();
 
-        state.scanTimer = setInterval(() => {
-            if (document.visibilityState === 'visible') scan();
-        }, CONFIG.scanMs);
+        // Phase 2 (once <body> exists): mount UI, observers, and periodic sync
+        onBodyReady(() => {
+            injectCSS(UI_CSS);
+            setupThemeWatcher();
+            createUI();
+            scan();
+            applySettings();
+            watchUIPresence();
+            setupTurnObserver();
 
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') {
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', () => {
+                    if (state.root) clampPosition(state.root);
+                    observeThemeTargets();
+                    scheduleThemeCheck(true);
+                    scan();
+                }, { once: true });
+            }
+
+            window.addEventListener('load', () => {
+                observeThemeTargets();
+                scheduleThemeCheck(true);
+            }, { once: true });
+
+            state.scanTimer = setInterval(() => {
+                if (document.visibilityState === 'visible') scan();
+            }, CONFIG.scanMs);
+
+            let returnTimer = null;
+            const onReturn = () => {
+                if (document.visibilityState !== 'visible') return;
                 syncGlobalFromStorage();
                 scheduleThemeCheck(false);
-                scan();
-            }
-        });
+                scheduleScan();
+                clearTimeout(returnTimer);
+                returnTimer = setTimeout(scheduleScan, 400);
+            };
 
-        window.addEventListener('focus', () => {
-            syncGlobalFromStorage();
-            scheduleThemeCheck(false);
-            scan();
-        });
+            document.addEventListener('visibilitychange', onReturn);
+            window.addEventListener('focus', onReturn);
+            window.addEventListener('pageshow', (e) => {
+                if (e.persisted) onReturn();
+            });
 
-        console.log(`[AI OptiChat Build ${BUILD_VERSION}] Initialized on ${location.hostname}`);
+            console.log(`[AI OptiChat Build ${BUILD_VERSION}] Initialized on ${location.hostname}`);
+        });
     }
 
     init();
